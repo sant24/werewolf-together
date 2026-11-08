@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { nanoid } from "nanoid";
 import { transition, viewFor } from "@/game/engine";
+import { publishEvents } from "@/lib/ably";
 import { issueToken, loadGame, saveGame, withGameLock } from "@/lib/redis";
 import { joinRoomSchema, roomCodeSchema } from "@/lib/schemas";
 import { errorResponse, HttpError, parse, readJson } from "@/lib/api";
@@ -12,17 +13,18 @@ export async function POST(req: Request, ctx: { params: Promise<{ code: string }
     const { name } = parse(joinRoomSchema, await readJson(req));
     const playerId = nanoid(10);
  
-    const { state, token } = await withGameLock(code, async () => {
+    const { result, token } = await withGameLock(code, async () => {
       const current = await loadGame(code);
       if (!current) throw new HttpError(404, "Room not found");
  
       const result = transition(current, { type: "join", playerId, name }); // throws if illegal
       const token = await issueToken(code, playerId);
       await saveGame(result.state);
-      return { state: result.state, token };
+      return { result, token };
     });
  
-    return NextResponse.json({ code, playerId, token, view: viewFor(state, playerId) });
+    await publishEvents(code, result.events); // tells everyone in the lobby
+    return NextResponse.json({ code, playerId, token, view: viewFor(result.state, playerId) });
   } catch (error) {
     return errorResponse(error);
   }

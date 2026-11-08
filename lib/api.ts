@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { z } from "zod";
 import { EngineError } from "@/game/engine";
+import { playerIdFromToken } from "@/lib/redis";
 
 export class HttpError extends Error {
   status: number;
@@ -27,6 +28,20 @@ export function parse<S extends z.ZodType>(schema: S, data: unknown): z.output<S
     throw new HttpError(400, result.error.issues[0]?.message ?? "Invalid request");
   }
   return result.data;
+}
+
+/**
+ * Works out which player is calling from the secret token in the
+ * `Authorization: Bearer <token>` header. Never trust a player id sent in the body.
+ */
+export async function authenticate(req: Request, code: string): Promise<string> {
+  const header = req.headers.get("authorization") ?? "";
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  if (!token) throw new HttpError(401, "Missing player token");
+
+  const playerId = await playerIdFromToken(code, token);
+  if (!playerId) throw new HttpError(401, "Invalid player token");
+  return playerId;
 }
 
 /** Turns anything thrown inside a route into a JSON error response. */
