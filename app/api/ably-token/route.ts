@@ -3,7 +3,6 @@ import { ablyRest, playerChannel, publicChannel } from "@/lib/ably";
 import { authenticate, errorResponse, parse } from "@/lib/api";
 import { roomCodeSchema } from "@/lib/schemas";
 
-export const dynamic = "force-dynamic";
 
 /**
  * GET /api/ably-token?code=ABCD   (header: Authorization: Bearer <player token>)

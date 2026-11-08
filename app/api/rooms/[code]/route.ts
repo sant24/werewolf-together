@@ -4,7 +4,6 @@ import { loadGame } from "@/lib/redis";
 import { roomCodeSchema } from "@/lib/schemas";
 import { authenticate, errorResponse, HttpError, parse } from "@/lib/api";
  
-export const dynamic = "force-dynamic";
  
 /** GET /api/rooms/ABCD  (header: Authorization: Bearer <token>)  ->  this player's view. */
 export async function GET(req: Request, ctx: { params: Promise<{ code: string }> }) {
