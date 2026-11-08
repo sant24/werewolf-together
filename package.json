@@ -9,8 +9,9 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@ably/pubsub-device": "^3.0.0",
+    "@ably/pubsub-server": "^3.0.0",
     "@upstash/redis": "^1.41.0",
-    "ably": "^2.30.0",
     "nanoid": "^6.0.2",
     "next": "16.4.4",
     "react": "19.3.0",

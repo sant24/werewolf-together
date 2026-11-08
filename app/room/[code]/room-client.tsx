@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import * as Ably from "ably";
+import { createClient } from "@ably/pubsub-device";
 import type { GameEvent, PlayerView, Role } from "@/game/types";
 import {
   clearSession,
@@ -98,8 +98,9 @@ export default function RoomClient({ code }: { code: string }) {
  
     const nameOf = (id: string) => playersRef.current.find((p) => p.id === id)?.name ?? "Someone";
  
-    function onMessage(message: Ably.Message) {
-      const event = message.data as GameEvent;
+    function onMessage(message: { data?: unknown }) {
+      const event = message.data as GameEvent | undefined;
+      if (!event) return;
       if (event.type === "seer_result") {
         setInspected((prev) => ({ ...prev, [event.targetId]: event.isWerewolf }));
       }
@@ -108,7 +109,10 @@ export default function RoomClient({ code }: { code: string }) {
       void refresh();
     }
  
-    const realtime = new Ably.Realtime({
+    // The device package declares this is a user's browser. Ably counts users by clientId,
+    // so we pass the player's id (it matches the clientId inside the token our server issues).
+    const realtime = createClient({
+      clientId: session.playerId,
       // We fetch the token ourselves so any failure is visible (on screen and in the console).
       authCallback: async (_params, callback) => {
         try {
@@ -524,4 +528,3 @@ function JoinPrompt({ code, onJoined }: { code: string; onJoined: (session: Sess
     </div>
   );
 }
- 
