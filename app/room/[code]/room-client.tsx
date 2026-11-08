@@ -64,6 +64,7 @@ export default function RoomClient({ code }: { code: string }) {
   const [view, setView] = useState<PlayerView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [live, setLive] = useState(false);
+  const [liveNote, setLiveNote] = useState<string | null>(null); // why realtime is offline, if known
   const [log, setLog] = useState<string[]>([]);
   const [inspected, setInspected] = useState<Record<string, boolean>>({}); // seer results: player id -> is werewolf
   const [busy, setBusy] = useState(false);
@@ -108,19 +109,53 @@ export default function RoomClient({ code }: { code: string }) {
     }
  
     const realtime = new Ably.Realtime({
-      authUrl: `/api/ably-token?code=${code}`,
-      authHeaders: { Authorization: `Bearer ${token}` },
+      // We fetch the token ourselves so any failure is visible (on screen and in the console).
+      authCallback: async (_params, callback) => {
+        try {
+          const res = await fetch(`/api/ably-token?code=${code}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: "no-store",
+          });
+          const body = await res.json().catch(() => null);
+          if (!res.ok) throw new Error(body?.error ?? `Token request failed (${res.status})`);
+          callback(null, body);
+        } catch (e) {
+          const message = e instanceof Error ? e.message : "Token request failed";
+          console.error("Ably auth failed:", e);
+          setLiveNote(message);
+          callback(message, null);
+        }
+      },
     });
     realtime.connection.on((change) => {
       setLive(change.current === "connected");
+      setLiveNote(change.current === "connected" ? null : (change.reason?.message ?? null));
       if (change.current === "connected") void refresh(); // catch up after (re)connecting
     });
-    realtime.channels.get(`room:${code}:public`).subscribe(onMessage);
-    realtime.channels.get(`room:${code}:player:${session.playerId}`).subscribe(onMessage);
+ 
+    const publicChannel = realtime.channels.get(`room:${code}:public`);
+    const privateChannel = realtime.channels.get(`room:${code}:player:${session.playerId}`);
+    for (const channel of [publicChannel, privateChannel]) {
+      channel.on((change) => {
+        if (change.current === "failed") setLiveNote(change.reason?.message ?? "Could not listen to the room");
+      });
+      channel.subscribe(onMessage);
+    }
+ 
+    // Safety net: even if realtime is down, re-check every few seconds while the tab is visible.
+    const poll = setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, 4000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
  
     void refresh();
     return () => {
       cancelled = true;
+      clearInterval(poll);
+      document.removeEventListener("visibilitychange", onVisible);
       realtime.close();
     };
   }, [code, session]);
@@ -342,7 +377,7 @@ export default function RoomClient({ code }: { code: string }) {
           <div className="space-y-1 text-right text-sm">
             <p className="flex items-center justify-end gap-2 text-neutral-400">
               <span className={`h-2 w-2 rounded-full ${live ? "bg-green-500" : "bg-neutral-600"}`} />
-              {live ? "Live" : "Connecting"}
+              {live ? "Live" : liveNote ? `Offline: ${liveNote}` : "Connecting"}
             </p>
             <button className="text-neutral-300 underline" onClick={copyLink}>
               {copied ? "Link copied!" : "Copy invite link"}
