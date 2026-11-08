@@ -1,0 +1,492 @@
+"use client";
+ 
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import * as Ably from "ably";
+import type { GameEvent, PlayerView, Role } from "@/game/types";
+import {
+  clearSession,
+  fetchView,
+  joinRoom,
+  loadSession,
+  saveSession,
+  sendAction,
+  type ClientAction,
+  type Session,
+} from "@/lib/client-api";
+ 
+type Player = PlayerView["players"][number];
+ 
+const ROLE_LABEL: Record<Role, string> = {
+  villager: "Villager",
+  werewolf: "Werewolf",
+  seer: "Seer",
+  hunter: "Hunter",
+};
+ 
+const MIN_PLAYERS = 4; // keep in sync with game/engine.ts
+ 
+function describeEvent(event: GameEvent, nameOf: (id: string) => string): string | null {
+  switch (event.type) {
+    case "player_joined":
+      return `${event.name} joined the room`;
+    case "player_left":
+      return `${nameOf(event.playerId)} left the room`;
+    case "game_started":
+      return "The game has started";
+    case "night_started":
+      return `Night ${event.round} begins`;
+    case "night_result":
+      return event.killedId ? `${nameOf(event.killedId)} was killed in the night` : "Nobody died last night";
+    case "seer_result":
+      return `You inspected ${nameOf(event.targetId)}: ${event.isWerewolf ? "a werewolf!" : "not a werewolf"}`;
+    case "hunter_died":
+      return `${nameOf(event.hunterId)} was the hunter and takes one last shot`;
+    case "hunter_shot":
+      return `${nameOf(event.hunterId)} shot ${nameOf(event.targetId)}`;
+    case "vote_started":
+      return "Voting has begun";
+    case "vote_result":
+      return event.eliminatedId
+        ? `${nameOf(event.eliminatedId)} was voted out`
+        : "The vote was tied, so nobody is eliminated";
+    case "game_ended":
+      return `${event.winner === "villagers" ? "The villagers" : "The werewolves"} win!`;
+    case "role_assigned":
+      return null;
+  }
+}
+ 
+export default function RoomClient({ code }: { code: string }) {
+  const router = useRouter();
+  const [session, setSession] = useState<Session | null | undefined>(undefined); // undefined = still loading
+  const [view, setView] = useState<PlayerView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [live, setLive] = useState(false);
+  const [log, setLog] = useState<string[]>([]);
+  const [inspected, setInspected] = useState<Record<string, boolean>>({}); // seer results: player id -> is werewolf
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const playersRef = useRef<Player[]>([]);
+ 
+  useEffect(() => {
+    setSession(loadSession(code));
+  }, [code]);
+ 
+  useEffect(() => {
+    if (view) playersRef.current = view.players;
+  }, [view]);
+ 
+  // Load my view and keep it fresh: every realtime message triggers a re-fetch.
+  useEffect(() => {
+    if (!session) return;
+    let cancelled = false;
+    const token = session.token;
+ 
+    async function refresh() {
+      try {
+        const data = await fetchView(code, token);
+        if (cancelled) return;
+        setView(data.view);
+        setError(null);
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Could not load the room");
+      }
+    }
+ 
+    const nameOf = (id: string) => playersRef.current.find((p) => p.id === id)?.name ?? "Someone";
+ 
+    function onMessage(message: Ably.Message) {
+      const event = message.data as GameEvent;
+      if (event.type === "seer_result") {
+        setInspected((prev) => ({ ...prev, [event.targetId]: event.isWerewolf }));
+      }
+      const line = describeEvent(event, nameOf);
+      if (line) setLog((prev) => [...prev.slice(-29), line]);
+      void refresh();
+    }
+ 
+    const realtime = new Ably.Realtime({
+      authUrl: `/api/ably-token?code=${code}`,
+      authHeaders: { Authorization: `Bearer ${token}` },
+    });
+    realtime.connection.on((change) => {
+      setLive(change.current === "connected");
+      if (change.current === "connected") void refresh(); // catch up after (re)connecting
+    });
+    realtime.channels.get(`room:${code}:public`).subscribe(onMessage);
+    realtime.channels.get(`room:${code}:player:${session.playerId}`).subscribe(onMessage);
+ 
+    void refresh();
+    return () => {
+      cancelled = true;
+      realtime.close();
+    };
+  }, [code, session]);
+ 
+  async function act(action: ClientAction) {
+    if (!session) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await sendAction(code, session.token, action);
+      setView(data.view);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Something went wrong");
+    } finally {
+      setBusy(false);
+    }
+  }
+ 
+  async function leave() {
+    await act({ type: "leave" });
+    clearSession(code);
+    router.push("/");
+  }
+ 
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/room/${code}`);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // clipboard may be blocked; the code is on screen anyway
+    }
+  }
+ 
+  // ----- screens before we have a view -----
+ 
+  if (session === undefined) return <Shell>Loading…</Shell>;
+ 
+  if (session === null) {
+    return (
+      <Shell>
+        <JoinPrompt
+          code={code}
+          onJoined={(s) => {
+            setSession(s);
+          }}
+        />
+      </Shell>
+    );
+  }
+ 
+  if (!view) {
+    return (
+      <Shell>
+        {error ? (
+          <div className="space-y-3 text-center">
+            <p className="text-red-400">{error}</p>
+            <Link href="/" className="underline" onClick={() => clearSession(code)}>
+              Back to home
+            </Link>
+          </div>
+        ) : (
+          "Connecting…"
+        )}
+      </Shell>
+    );
+  }
+ 
+  // ----- main game screen -----
+ 
+  const me = view.me;
+  const players = view.players;
+  const alivePlayers = players.filter((p) => p.alive);
+  const isHost = !!me && view.hostId === me.id;
+  const hostAlive = players.some((p) => p.id === view.hostId && p.alive);
+  const nameOf = (id: string) => players.find((p) => p.id === id)?.name ?? "Someone";
+ 
+  if (!me) {
+    return (
+      <Shell>
+        <div className="space-y-3 text-center">
+          <p>You are not in this room.</p>
+          <Link href="/" className="underline" onClick={() => clearSession(code)}>
+            Back to home
+          </Link>
+        </div>
+      </Shell>
+    );
+  }
+ 
+  const others = alivePlayers.filter((p) => p.id !== me.id);
+ 
+  function panel() {
+    if (!me) return null;
+ 
+    if (view!.phase === "lobby") {
+      return (
+        <div className="space-y-3">
+          {isHost ? (
+            <button
+              className={primaryButton}
+              disabled={busy || players.length < MIN_PLAYERS}
+              onClick={() => act({ type: "start" })}
+            >
+              {players.length < MIN_PLAYERS ? `Need ${MIN_PLAYERS - players.length} more player(s)` : "Start the game"}
+            </button>
+          ) : (
+            <p className="text-neutral-400">Waiting for the host to start the game…</p>
+          )}
+          <button className={secondaryButton} disabled={busy} onClick={leave}>
+            Leave room
+          </button>
+        </div>
+      );
+    }
+ 
+    if (view!.phase === "ended") {
+      return (
+        <div className="space-y-3 text-center">
+          <p className="text-2xl font-bold">
+            {view!.winner === "villagers" ? "The villagers win!" : "The werewolves win!"}
+          </p>
+          <Link href="/" className={`${primaryButton} inline-block`} onClick={() => clearSession(code)}>
+            Back to home
+          </Link>
+        </div>
+      );
+    }
+ 
+    if (view!.phase === "hunterShot") {
+      const hunterId = view!.hunterShot?.hunterId;
+      if (me.id === hunterId) {
+        return (
+          <Picker
+            prompt="You were the hunter. Take your last shot:"
+            players={alivePlayers}
+            busy={busy}
+            onPick={(id) => act({ type: "hunterAction", targetId: id })}
+          />
+        );
+      }
+      return <p className="text-neutral-400">{hunterId ? nameOf(hunterId) : "The hunter"} is taking a last shot…</p>;
+    }
+ 
+    if (!me.alive) {
+      return <p className="text-neutral-400">You are dead. Watch in silence.</p>;
+    }
+ 
+    if (view!.phase === "night") {
+      if (me.role === "werewolf") {
+        const targets = alivePlayers.filter((p) => p.role !== "werewolf");
+        return (
+          <div className="space-y-2">
+            <Picker
+              prompt="Choose who the werewolves kill tonight:"
+              players={targets}
+              busy={busy}
+              onPick={(id) => act({ type: "wolfVote", targetId: id })}
+            />
+            {view!.hasActed && <p className="text-sm text-neutral-400">Vote sent. You can change it until the night ends.</p>}
+          </div>
+        );
+      }
+      if (me.role === "seer") {
+        return view!.hasActed ? (
+          <p className="text-neutral-400">You have inspected someone. Waiting for morning…</p>
+        ) : (
+          <Picker
+            prompt="Choose someone to inspect:"
+            players={others}
+            busy={busy}
+            onPick={(id) => act({ type: "seerAction", targetId: id })}
+          />
+        );
+      }
+      return <p className="text-neutral-400">Night falls. Stay quiet until morning…</p>;
+    }
+ 
+    if (view!.phase === "day") {
+      const canStartVote = isHost || !hostAlive;
+      return (
+        <div className="space-y-3">
+          <p className="text-neutral-300">It is daytime. Discuss who the werewolf might be.</p>
+          {canStartVote ? (
+            <button className={primaryButton} disabled={busy} onClick={() => act({ type: "startVote" })}>
+              Start the vote
+            </button>
+          ) : (
+            <p className="text-sm text-neutral-400">The host will start the vote.</p>
+          )}
+        </div>
+      );
+    }
+ 
+    // vote
+    return (
+      <div className="space-y-2">
+        <Picker
+          prompt="Vote to eliminate someone:"
+          players={others}
+          busy={busy}
+          onPick={(id) => act({ type: "vote", targetId: id })}
+        />
+        {view!.hasActed && <p className="text-sm text-neutral-400">Vote sent. You can change it until everyone has voted.</p>}
+      </div>
+    );
+  }
+ 
+  const seerNotes = Object.entries(inspected);
+ 
+  return (
+    <main className="min-h-screen flex-1 bg-neutral-950 p-4 text-neutral-100">
+      <div className="mx-auto max-w-xl space-y-5">
+        <header className="flex items-start justify-between gap-3">
+          <div>
+            <p className="text-xs uppercase tracking-widest text-neutral-500">Room</p>
+            <p className="font-mono text-3xl font-bold tracking-widest">{code}</p>
+          </div>
+          <div className="space-y-1 text-right text-sm">
+            <p className="flex items-center justify-end gap-2 text-neutral-400">
+              <span className={`h-2 w-2 rounded-full ${live ? "bg-green-500" : "bg-neutral-600"}`} />
+              {live ? "Live" : "Connecting"}
+            </p>
+            <button className="text-neutral-300 underline" onClick={copyLink}>
+              {copied ? "Link copied!" : "Copy invite link"}
+            </button>
+          </div>
+        </header>
+ 
+        <section className="rounded-xl border border-neutral-800 bg-neutral-900 p-4">
+          <p className="text-xs uppercase tracking-widest text-neutral-500">
+            {view.phase === "lobby" ? "Lobby" : view.phase === "ended" ? "Game over" : `Round ${view.round} · ${view.phase}`}
+          </p>
+          {me.role && (
+            <p className="mt-1 text-lg">
+              Your role: <strong>{ROLE_LABEL[me.role]}</strong>
+              {!me.alive && " (dead)"}
+            </p>
+          )}
+          <div className="mt-3">{panel()}</div>
+          {error && <p className="mt-3 text-sm text-red-400">{error}</p>}
+        </section>
+ 
+        <section>
+          <h2 className="mb-2 text-sm font-semibold text-neutral-400">Players ({players.length})</h2>
+          <ul className="space-y-1">
+            {players.map((p) => (
+              <li key={p.id} className="flex items-center justify-between rounded-lg bg-neutral-900 px-3 py-2">
+                <span className={p.alive ? "" : "text-neutral-500 line-through"}>
+                  {p.name}
+                  {p.id === me.id && " (you)"}
+                  {p.id === view.hostId && " · host"}
+                </span>
+                <span className="text-xs text-neutral-400">{p.role ? ROLE_LABEL[p.role] : ""}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+ 
+        {seerNotes.length > 0 && (
+          <section>
+            <h2 className="mb-2 text-sm font-semibold text-neutral-400">Your inspections</h2>
+            <ul className="space-y-1 text-sm">
+              {seerNotes.map(([id, isWolf]) => (
+                <li key={id}>
+                  {nameOf(id)}: {isWolf ? "werewolf" : "not a werewolf"}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+ 
+        {log.length > 0 && (
+          <section>
+            <h2 className="mb-2 text-sm font-semibold text-neutral-400">What happened</h2>
+            <ul className="space-y-1 text-sm text-neutral-300">
+              {[...log].reverse().map((line, i) => (
+                <li key={`${log.length - i}-${line}`}>{line}</li>
+              ))}
+            </ul>
+          </section>
+        )}
+      </div>
+    </main>
+  );
+}
+ 
+const primaryButton =
+  "w-full rounded-lg bg-neutral-100 px-4 py-2 text-center font-medium text-neutral-900 hover:bg-white disabled:opacity-50";
+const secondaryButton =
+  "w-full rounded-lg border border-neutral-700 px-4 py-2 text-neutral-300 hover:bg-neutral-800 disabled:opacity-50";
+ 
+function Shell({ children }: { children: React.ReactNode }) {
+  return (
+    <main className="flex min-h-screen flex-1 items-center justify-center bg-neutral-950 p-6 text-neutral-300">
+      {children}
+    </main>
+  );
+}
+ 
+function Picker({
+  prompt,
+  players,
+  busy,
+  onPick,
+}: {
+  prompt: string;
+  players: Player[];
+  busy: boolean;
+  onPick: (id: string) => void;
+}) {
+  return (
+    <div>
+      <p className="mb-2 text-sm text-neutral-300">{prompt}</p>
+      <div className="flex flex-wrap gap-2">
+        {players.map((p) => (
+          <button
+            key={p.id}
+            disabled={busy}
+            onClick={() => onPick(p.id)}
+            className="rounded-lg border border-neutral-600 px-3 py-1.5 text-sm hover:bg-neutral-800 disabled:opacity-50"
+          >
+            {p.name}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+ 
+function JoinPrompt({ code, onJoined }: { code: string; onJoined: (session: Session) => void }) {
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+ 
+  async function join() {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await joinRoom(code, name);
+      const session = { playerId: result.playerId, token: result.token };
+      saveSession(code, session);
+      onJoined(session);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Something went wrong");
+      setBusy(false);
+    }
+  }
+ 
+  return (
+    <div className="w-full max-w-sm space-y-4">
+      <h1 className="text-center text-2xl font-bold text-neutral-100">
+        Join room <span className="font-mono tracking-widest">{code}</span>
+      </h1>
+      <input
+        className="w-full rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-2 text-neutral-100 placeholder-neutral-500 outline-none focus:border-neutral-400"
+        placeholder="Your name"
+        maxLength={20}
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+      />
+      <button className={primaryButton} disabled={busy || !name.trim()} onClick={join}>
+        Join
+      </button>
+      {error && <p className="text-center text-sm text-red-400">{error}</p>}
+    </div>
+  );
+}
+ 
