@@ -1,26 +1,33 @@
 export type Role = "villager" | "werewolf" | "seer" | "hunter";
 export type Phase = "lobby" | "night" | "day" | "vote" | "hunterShot" | "ended";
 export type Team = "villagers" | "werewolves";
-
+ 
 export interface Player {
   id: string;
   name: string;
   role: Role | null; // null while the game is in the lobby
   alive: boolean;
 }
-
+ 
 export interface NightState {
   wolfVotes: Record<string, string>; // werewolf id -> target id
   seerTarget: string | null;
 }
-
+ 
+/** How the host wants the roles split. null in GameState means "automatic". Villagers fill the rest. */
+export interface RoleConfig {
+  werewolves: number;
+  seer: boolean;
+  hunter: boolean;
+}
+ 
 /** Set while the game is paused waiting for a dead hunter to take their shot. */
 export interface HunterShotState {
   hunterId: string;
   /** Where the game continues once the shot is taken. */
   next: "day" | "night";
 }
-
+ 
 /** The full, authoritative state. Lives on the server (Redis) only. Never send it to clients. */
 export interface GameState {
   code: string;
@@ -31,19 +38,21 @@ export interface GameState {
   nightState: NightState;
   votes: Record<string, string>; // voter id -> target id
   hunterShot: HunterShotState | null;
+  roleConfig: RoleConfig | null; // null = automatic
   winner: Team | null; // null until the game has ended
 }
-
+ 
 export type Action =
   | { type: "join"; playerId: string; name: string }
   | { type: "leave"; playerId: string }
+  | { type: "setRoles"; playerId: string; config: RoleConfig | null } // host only, lobby only
   | { type: "start"; playerId: string }
   | { type: "wolfVote"; playerId: string; targetId: string }
   | { type: "seerAction"; playerId: string; targetId: string }
   | { type: "hunterAction"; playerId: string; targetId: string } // the dead hunter's shot
   | { type: "startVote"; playerId: string }
   | { type: "vote"; playerId: string; targetId: string };
-
+ 
 /**
  * Events produced by a transition. `to` says who may see it:
  * "all" = public channel, otherwise a single player's id (private channel).
@@ -51,6 +60,7 @@ export type Action =
 export type GameEvent =
   | { type: "player_joined"; to: "all"; playerId: string; name: string }
   | { type: "player_left"; to: "all"; playerId: string }
+  | { type: "roles_updated"; to: "all"; config: RoleConfig | null }
   | { type: "game_started"; to: "all" }
   | { type: "role_assigned"; to: string; role: Role; teammates: string[] }
   | { type: "night_started"; to: "all"; round: number }
@@ -66,7 +76,7 @@ export type GameEvent =
       tally: Record<string, number>;
     }
   | { type: "game_ended"; to: "all"; winner: Team; roles: Record<string, Role> };
-
+ 
 /** What one specific player is allowed to know. This is what API routes return to clients. */
 export interface PlayerView {
   code: string;
@@ -78,6 +88,8 @@ export interface PlayerView {
   players: { id: string; name: string; alive: boolean; role: Role | null }[];
   /** True if I already submitted my action/vote for the current phase. */
   hasActed: boolean;
+  /** The host's role settings (null = automatic). */
+  roleConfig: RoleConfig | null;
   /** Set during the "hunterShot" phase so the UI knows whose shot it is. */
   hunterShot: { hunterId: string } | null;
 }

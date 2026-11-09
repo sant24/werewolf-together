@@ -1,10 +1,12 @@
+// FILE: app/room/[code]/room-client.tsx
 "use client";
- 
+
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@ably/pubsub-device";
-import type { GameEvent, PlayerView, Role } from "@/game/types";
+import type { GameEvent, PlayerView, Role, RoleConfig } from "@/game/types";
+import { configProblem, defaultConfig, roleCounts } from "@/game/roles";
 import {
   clearSession,
   fetchView,
@@ -15,24 +17,27 @@ import {
   type ClientAction,
   type Session,
 } from "@/lib/client-api";
- 
+
 type Player = PlayerView["players"][number];
- 
+
 const ROLE_LABEL: Record<Role, string> = {
   villager: "Villager",
   werewolf: "Werewolf",
   seer: "Seer",
   hunter: "Hunter",
 };
- 
+
 const MIN_PLAYERS = 4; // keep in sync with game/engine.ts
- 
+const MAX_WEREWOLVES = 9; // keep in sync with lib/schemas.ts
+
 function describeEvent(event: GameEvent, nameOf: (id: string) => string): string | null {
   switch (event.type) {
     case "player_joined":
       return `${event.name} joined the room`;
     case "player_left":
       return `${nameOf(event.playerId)} left the room`;
+    case "roles_updated":
+      return null; // the lobby panel already shows the settings
     case "game_started":
       return "The game has started";
     case "night_started":
@@ -57,7 +62,7 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
       return null;
   }
 }
- 
+
 export default function RoomClient({ code }: { code: string }) {
   const router = useRouter();
   const [session, setSession] = useState<Session | null | undefined>(undefined); // undefined = still loading
@@ -70,21 +75,21 @@ export default function RoomClient({ code }: { code: string }) {
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const playersRef = useRef<Player[]>([]);
- 
+
   useEffect(() => {
     setSession(loadSession(code));
   }, [code]);
- 
+
   useEffect(() => {
     if (view) playersRef.current = view.players;
   }, [view]);
- 
+
   // Load my view and keep it fresh: every realtime message triggers a re-fetch.
   useEffect(() => {
     if (!session) return;
     let cancelled = false;
     const token = session.token;
- 
+
     async function refresh() {
       try {
         const data = await fetchView(code, token);
@@ -95,9 +100,9 @@ export default function RoomClient({ code }: { code: string }) {
         if (!cancelled) setError(e instanceof Error ? e.message : "Could not load the room");
       }
     }
- 
+
     const nameOf = (id: string) => playersRef.current.find((p) => p.id === id)?.name ?? "Someone";
- 
+
     function onMessage(message: { data?: unknown }) {
       const event = message.data as GameEvent | undefined;
       if (!event) return;
@@ -108,7 +113,7 @@ export default function RoomClient({ code }: { code: string }) {
       if (line) setLog((prev) => [...prev.slice(-29), line]);
       void refresh();
     }
- 
+
     // The device package declares this is a user's browser. Ably counts users by clientId,
     // so we pass the player's id (it matches the clientId inside the token our server issues).
     const realtime = createClient({
@@ -136,7 +141,7 @@ export default function RoomClient({ code }: { code: string }) {
       setLiveNote(change.current === "connected" ? null : (change.reason?.message ?? null));
       if (change.current === "connected") void refresh(); // catch up after (re)connecting
     });
- 
+
     const publicChannel = realtime.channels.get(`room:${code}:public`);
     const privateChannel = realtime.channels.get(`room:${code}:player:${session.playerId}`);
     for (const channel of [publicChannel, privateChannel]) {
@@ -145,7 +150,7 @@ export default function RoomClient({ code }: { code: string }) {
       });
       channel.subscribe(onMessage);
     }
- 
+
     // Safety net: even if realtime is down, re-check every few seconds while the tab is visible.
     const poll = setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
@@ -154,7 +159,7 @@ export default function RoomClient({ code }: { code: string }) {
       if (document.visibilityState === "visible") void refresh();
     };
     document.addEventListener("visibilitychange", onVisible);
- 
+
     void refresh();
     return () => {
       cancelled = true;
@@ -163,7 +168,7 @@ export default function RoomClient({ code }: { code: string }) {
       realtime.close();
     };
   }, [code, session]);
- 
+
   async function act(action: ClientAction) {
     if (!session) return;
     setBusy(true);
@@ -177,13 +182,13 @@ export default function RoomClient({ code }: { code: string }) {
       setBusy(false);
     }
   }
- 
+
   async function leave() {
     await act({ type: "leave" });
     clearSession(code);
     router.push("/");
   }
- 
+
   async function copyLink() {
     try {
       await navigator.clipboard.writeText(`${window.location.origin}/room/${code}`);
@@ -193,11 +198,11 @@ export default function RoomClient({ code }: { code: string }) {
       // clipboard may be blocked; the code is on screen anyway
     }
   }
- 
+
   // ----- screens before we have a view -----
- 
+
   if (session === undefined) return <Shell>Loading…</Shell>;
- 
+
   if (session === null) {
     return (
       <Shell>
@@ -210,7 +215,7 @@ export default function RoomClient({ code }: { code: string }) {
       </Shell>
     );
   }
- 
+
   if (!view) {
     return (
       <Shell>
@@ -227,16 +232,16 @@ export default function RoomClient({ code }: { code: string }) {
       </Shell>
     );
   }
- 
+
   // ----- main game screen -----
- 
+
   const me = view.me;
   const players = view.players;
   const alivePlayers = players.filter((p) => p.alive);
   const isHost = !!me && view.hostId === me.id;
   const hostAlive = players.some((p) => p.id === view.hostId && p.alive);
   const nameOf = (id: string) => players.find((p) => p.id === id)?.name ?? "Someone";
- 
+
   if (!me) {
     return (
       <Shell>
@@ -249,22 +254,37 @@ export default function RoomClient({ code }: { code: string }) {
       </Shell>
     );
   }
- 
+
   const others = alivePlayers.filter((p) => p.id !== me.id);
- 
+  const rolesProblem =
+    players.length >= MIN_PLAYERS
+      ? configProblem(players.length, view.roleConfig ?? defaultConfig(players.length))
+      : null;
+
   function panel() {
     if (!me) return null;
- 
+
     if (view!.phase === "lobby") {
       return (
         <div className="space-y-3">
+          <RoleSettings
+            playerCount={players.length}
+            config={view!.roleConfig}
+            isHost={isHost}
+            busy={busy}
+            onChange={(config) => act({ type: "setRoles", config })}
+          />
           {isHost ? (
             <button
               className={primaryButton}
-              disabled={busy || players.length < MIN_PLAYERS}
+              disabled={busy || players.length < MIN_PLAYERS || !!rolesProblem}
               onClick={() => act({ type: "start" })}
             >
-              {players.length < MIN_PLAYERS ? `Need ${MIN_PLAYERS - players.length} more player(s)` : "Start the game"}
+              {players.length < MIN_PLAYERS
+                ? `Need ${MIN_PLAYERS - players.length} more player(s)`
+                : rolesProblem
+                  ? "Fix the role settings to start"
+                  : "Start the game"}
             </button>
           ) : (
             <p className="text-neutral-400">Waiting for the host to start the game…</p>
@@ -275,7 +295,7 @@ export default function RoomClient({ code }: { code: string }) {
         </div>
       );
     }
- 
+
     if (view!.phase === "ended") {
       return (
         <div className="space-y-3 text-center">
@@ -288,7 +308,7 @@ export default function RoomClient({ code }: { code: string }) {
         </div>
       );
     }
- 
+
     if (view!.phase === "hunterShot") {
       const hunterId = view!.hunterShot?.hunterId;
       if (me.id === hunterId) {
@@ -303,11 +323,11 @@ export default function RoomClient({ code }: { code: string }) {
       }
       return <p className="text-neutral-400">{hunterId ? nameOf(hunterId) : "The hunter"} is taking a last shot…</p>;
     }
- 
+
     if (!me.alive) {
       return <p className="text-neutral-400">You are dead. Watch in silence.</p>;
     }
- 
+
     if (view!.phase === "night") {
       if (me.role === "werewolf") {
         const targets = alivePlayers.filter((p) => p.role !== "werewolf");
@@ -337,7 +357,7 @@ export default function RoomClient({ code }: { code: string }) {
       }
       return <p className="text-neutral-400">Night falls. Stay quiet until morning…</p>;
     }
- 
+
     if (view!.phase === "day") {
       const canStartVote = isHost || !hostAlive;
       return (
@@ -353,7 +373,7 @@ export default function RoomClient({ code }: { code: string }) {
         </div>
       );
     }
- 
+
     // vote
     return (
       <div className="space-y-2">
@@ -367,9 +387,9 @@ export default function RoomClient({ code }: { code: string }) {
       </div>
     );
   }
- 
+
   const seerNotes = Object.entries(inspected);
- 
+
   return (
     <main className="min-h-screen flex-1 bg-neutral-950 p-4 text-neutral-100">
       <div className="mx-auto max-w-xl space-y-5">
@@ -388,7 +408,7 @@ export default function RoomClient({ code }: { code: string }) {
             </button>
           </div>
         </header>
- 
+
         <section className="rounded-xl border border-neutral-800 bg-neutral-900 p-4">
           <p className="text-xs uppercase tracking-widest text-neutral-500">
             {view.phase === "lobby" ? "Lobby" : view.phase === "ended" ? "Game over" : `Round ${view.round} · ${view.phase}`}
@@ -402,7 +422,7 @@ export default function RoomClient({ code }: { code: string }) {
           <div className="mt-3">{panel()}</div>
           {error && <p className="mt-3 text-sm text-red-400">{error}</p>}
         </section>
- 
+
         <section>
           <h2 className="mb-2 text-sm font-semibold text-neutral-400">Players ({players.length})</h2>
           <ul className="space-y-1">
@@ -418,7 +438,7 @@ export default function RoomClient({ code }: { code: string }) {
             ))}
           </ul>
         </section>
- 
+
         {seerNotes.length > 0 && (
           <section>
             <h2 className="mb-2 text-sm font-semibold text-neutral-400">Your inspections</h2>
@@ -431,7 +451,7 @@ export default function RoomClient({ code }: { code: string }) {
             </ul>
           </section>
         )}
- 
+
         {log.length > 0 && (
           <section>
             <h2 className="mb-2 text-sm font-semibold text-neutral-400">What happened</h2>
@@ -446,12 +466,12 @@ export default function RoomClient({ code }: { code: string }) {
     </main>
   );
 }
- 
+
 const primaryButton =
   "w-full rounded-lg bg-neutral-100 px-4 py-2 text-center font-medium text-neutral-900 hover:bg-white disabled:opacity-50";
 const secondaryButton =
   "w-full rounded-lg border border-neutral-700 px-4 py-2 text-neutral-300 hover:bg-neutral-800 disabled:opacity-50";
- 
+
 function Shell({ children }: { children: React.ReactNode }) {
   return (
     <main className="flex min-h-screen flex-1 items-center justify-center bg-neutral-950 p-6 text-neutral-300">
@@ -459,7 +479,108 @@ function Shell({ children }: { children: React.ReactNode }) {
     </main>
   );
 }
- 
+
+const stepButton =
+  "h-8 w-8 rounded-lg border border-neutral-600 text-lg leading-none hover:bg-neutral-800 disabled:opacity-40";
+
+function RoleSettings({
+  playerCount,
+  config,
+  isHost,
+  busy,
+  onChange,
+}: {
+  playerCount: number;
+  config: RoleConfig | null;
+  isHost: boolean;
+  busy: boolean;
+  onChange: (config: RoleConfig | null) => void;
+}) {
+  const effective = config ?? defaultConfig(playerCount);
+  const counts = roleCounts(playerCount, config);
+  const problem = playerCount >= MIN_PLAYERS ? configProblem(playerCount, effective) : null;
+
+  const summary = [
+    `${counts.werewolves} ${counts.werewolves === 1 ? "werewolf" : "werewolves"}`,
+    counts.seer ? "1 seer" : null,
+    counts.hunter ? "1 hunter" : null,
+    `${counts.villagers} ${counts.villagers === 1 ? "villager" : "villagers"}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
+
+  if (!isHost) {
+    return (
+      <p className="text-sm text-neutral-300">
+        <span className="text-neutral-500">Roles ({config ? "chosen by host" : "automatic"}): </span>
+        {summary}
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-3 rounded-lg border border-neutral-800 p-3">
+      <div className="flex items-center justify-between">
+        <span className="text-sm font-semibold">Roles</span>
+        <span className="text-xs text-neutral-500">{config ? "Custom" : "Automatic"}</span>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <span>Werewolves</span>
+        <div className="flex items-center gap-3">
+          <button
+            className={stepButton}
+            disabled={busy || effective.werewolves <= 1}
+            onClick={() => onChange({ ...effective, werewolves: effective.werewolves - 1 })}
+          >
+            −
+          </button>
+          <span className="w-5 text-center">{effective.werewolves}</span>
+          <button
+            className={stepButton}
+            disabled={busy || effective.werewolves >= MAX_WEREWOLVES}
+            onClick={() => onChange({ ...effective, werewolves: effective.werewolves + 1 })}
+          >
+            +
+          </button>
+        </div>
+      </div>
+
+      <label className="flex items-center justify-between">
+        <span>Seer</span>
+        <input
+          type="checkbox"
+          className="h-5 w-5"
+          checked={effective.seer}
+          disabled={busy}
+          onChange={(e) => onChange({ ...effective, seer: e.target.checked })}
+        />
+      </label>
+
+      <label className="flex items-center justify-between">
+        <span>Hunter</span>
+        <input
+          type="checkbox"
+          className="h-5 w-5"
+          checked={effective.hunter}
+          disabled={busy}
+          onChange={(e) => onChange({ ...effective, hunter: e.target.checked })}
+        />
+      </label>
+
+      <p className="text-sm text-neutral-400">
+        With {playerCount} {playerCount === 1 ? "player" : "players"}: {summary}
+      </p>
+      {problem && <p className="text-sm text-amber-400">{problem}</p>}
+      {config && (
+        <button className="text-sm text-neutral-400 underline" disabled={busy} onClick={() => onChange(null)}>
+          Reset to automatic
+        </button>
+      )}
+    </div>
+  );
+}
+
 function Picker({
   prompt,
   players,
@@ -489,12 +610,12 @@ function Picker({
     </div>
   );
 }
- 
+
 function JoinPrompt({ code, onJoined }: { code: string; onJoined: (session: Session) => void }) {
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
- 
+
   async function join() {
     setBusy(true);
     setError(null);
@@ -508,7 +629,7 @@ function JoinPrompt({ code, onJoined }: { code: string; onJoined: (session: Sess
       setBusy(false);
     }
   }
- 
+
   return (
     <div className="w-full max-w-sm space-y-4">
       <h1 className="text-center text-2xl font-bold text-neutral-100">

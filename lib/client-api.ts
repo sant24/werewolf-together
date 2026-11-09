@@ -1,26 +1,29 @@
-import type { PlayerView } from "@/game/types";
- 
+// FILE: lib/client-api.ts
+// Browser-side helpers: remembers who you are in each room and talks to the API routes.
+import type { PlayerView, RoleConfig } from "@/game/types";
+
 export interface Session {
   playerId: string;
   token: string;
 }
- 
+
 export interface JoinResult {
   code: string;
   playerId: string;
   token: string;
   view: PlayerView;
 }
- 
+
 /** Everything a player may send to /api/rooms/[code]/action. */
 export type ClientAction =
+  | { type: "setRoles"; config: RoleConfig | null }
   | { type: "start" }
   | { type: "leave" }
   | { type: "startVote" }
   | { type: "wolfVote" | "seerAction" | "hunterAction" | "vote"; targetId: string };
- 
+
 const sessionKey = (code: string) => `werewolf:${code}`;
- 
+
 export function loadSession(code: string): Session | null {
   try {
     const raw = localStorage.getItem(sessionKey(code));
@@ -29,7 +32,7 @@ export function loadSession(code: string): Session | null {
     return null;
   }
 }
- 
+
 export function saveSession(code: string, session: Session): void {
   try {
     localStorage.setItem(sessionKey(code), JSON.stringify(session));
@@ -37,7 +40,7 @@ export function saveSession(code: string, session: Session): void {
     // Storage can be blocked (private mode); the player just won't be remembered.
   }
 }
- 
+
 export function clearSession(code: string): void {
   try {
     localStorage.removeItem(sessionKey(code));
@@ -45,14 +48,14 @@ export function clearSession(code: string): void {
     // ignore
   }
 }
- 
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { cache: "no-store", ...init });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? "Request failed");
   return data as T;
 }
- 
+
 const jsonPost = (body: unknown, token?: string): RequestInit => ({
   method: "POST",
   headers: {
@@ -61,16 +64,16 @@ const jsonPost = (body: unknown, token?: string): RequestInit => ({
   },
   body: JSON.stringify(body),
 });
- 
+
 export const createRoom = (name: string) => request<JoinResult>("/api/rooms", jsonPost({ name }));
- 
+
 export const joinRoom = (code: string, name: string) =>
   request<JoinResult>(`/api/rooms/${code}/join`, jsonPost({ name }));
- 
+
 export const fetchView = (code: string, token: string) =>
   request<{ view: PlayerView }>(`/api/rooms/${code}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
- 
+
 export const sendAction = (code: string, token: string, action: ClientAction) =>
   request<{ view: PlayerView }>(`/api/rooms/${code}/action`, jsonPost(action, token));

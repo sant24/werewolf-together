@@ -7,6 +7,7 @@ import type {
   PlayerView,
   Role,
 } from "./types";
+import { buildRoles, configProblem, defaultConfig } from "./roles";
 
 export class EngineError extends Error {
   constructor(message: string) {
@@ -44,19 +45,9 @@ export function createGame(code: string, hostId: string, hostName: string): Game
     nightState: emptyNight(),
     votes: {},
     hunterShot: null,
+    roleConfig: null,
     winner: null,
   };
-}
-
-/** 1 werewolf per 4 players (min 1), 1 seer, 1 hunter from 5 players, rest villagers. */
-export function buildRoles(playerCount: number): Role[] {
-  const roles: Role[] = [];
-  const wolves = Math.max(1, Math.floor(playerCount / 4));
-  for (let i = 0; i < wolves; i++) roles.push("werewolf");
-  roles.push("seer");
-  if (playerCount >= 5) roles.push("hunter");
-  while (roles.length < playerCount) roles.push("villager");
-  return roles;
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +72,9 @@ export function transition(
       break;
     case "leave":
       leave(next, action, events);
+      break;
+    case "setRoles":
+      setRoles(next, action, events);
       break;
     case "start":
       start(next, action, events, rng);
@@ -134,12 +128,29 @@ function leave(s: GameState, a: OF<"leave">, events: GameEvent[]) {
   events.push({ type: "player_left", to: "all", playerId: a.playerId });
 }
 
+function setRoles(s: GameState, a: OF<"setRoles">, events: GameEvent[]) {
+  if (s.phase !== "lobby") fail("Roles can only be changed in the lobby");
+  if (a.playerId !== s.hostId) fail("Only the host can change the roles");
+
+  const config = a.config;
+  if (config && (!Number.isInteger(config.werewolves) || config.werewolves < 1 || config.werewolves > MAX_PLAYERS)) {
+    fail("Invalid number of werewolves");
+  }
+  // Whether the settings fit is checked when the game starts, because players can still join.
+  s.roleConfig = config;
+  events.push({ type: "roles_updated", to: "all", config });
+}
+
 function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
   if (s.phase !== "lobby") fail("The game has already started");
   if (a.playerId !== s.hostId) fail("Only the host can start the game");
   if (s.players.length < MIN_PLAYERS) fail(`Need at least ${MIN_PLAYERS} players to start`);
 
-  const roles = shuffle(buildRoles(s.players.length), rng);
+  const config = s.roleConfig ?? null;
+  const problem = configProblem(s.players.length, config ?? defaultConfig(s.players.length));
+  if (problem) fail(`Role settings do not fit ${s.players.length} players: ${problem}`);
+
+  const roles = shuffle(buildRoles(s.players.length, config), rng);
   s.players.forEach((p, i) => {
     p.role = roles[i];
   });
@@ -356,6 +367,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
       role: canSeeRole(p) ? p.role : null,
     })),
     hasActed,
+    roleConfig: s.roleConfig ?? null,
     hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterId } : null,
   };
 }

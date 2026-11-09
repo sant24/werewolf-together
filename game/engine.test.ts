@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { createGame, transition, viewFor, EngineError } from "./engine";
-import type { Action, GameState, Role } from "./types";
+import type { Action, GameState, Role, RoleConfig } from "./types";
+import { configProblem, defaultConfig, roleCounts } from "./roles";
 
 const rng = () => 0; // deterministic
 
@@ -14,6 +15,16 @@ function startedGame(n: number): GameState {
   for (let i = 1; i < n; i++) {
     s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
   }
+  return step(s, { type: "start", playerId: "p0" }).state;
+}
+
+/** Like startedGame, but the host sets role settings first. */
+function startedWith(n: number, config: RoleConfig | null): GameState {
+  let s = createGame("ABCD", "p0", "Player0");
+  for (let i = 1; i < n; i++) {
+    s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
+  }
+  s = step(s, { type: "setRoles", playerId: "p0", config }).state;
   return step(s, { type: "start", playerId: "p0" }).state;
 }
 
@@ -98,6 +109,67 @@ describe("role assignment", () => {
     const roleEvents = events.filter((e) => e.type === "role_assigned");
     expect(roleEvents).toHaveLength(4);
     expect(new Set(roleEvents.map((e) => e.to)).size).toBe(4);
+  });
+});
+
+describe("role settings", () => {
+  const count = (s: GameState, r: Role) => s.players.filter((p) => p.role === r).length;
+
+  it("lets only the host change them, and only in the lobby", () => {
+    let s = createGame("ABCD", "p0", "A");
+    s = step(s, { type: "join", playerId: "p1", name: "B" }).state;
+    const config = { werewolves: 1, seer: false, hunter: false };
+    expect(() => step(s, { type: "setRoles", playerId: "p1", config })).toThrow(/host/);
+    expect(() => step(s, { type: "setRoles", playerId: "p0", config: { ...config, werewolves: 0 } })).toThrow(/werewolves/);
+
+    const res = step(s, { type: "setRoles", playerId: "p0", config });
+    expect(res.state.roleConfig).toEqual(config);
+    expect(res.events.find((e) => e.type === "roles_updated")).toBeDefined();
+    expect(viewFor(res.state, "p1").roleConfig).toEqual(config);
+
+    const started = startedGame(4);
+    expect(() => step(started, { type: "setRoles", playerId: "p0", config })).toThrow(/lobby/);
+  });
+
+  it("uses the host's custom split when the game starts", () => {
+    const s = startedWith(8, { werewolves: 3, seer: false, hunter: false });
+    expect(count(s, "werewolf")).toBe(3);
+    expect(count(s, "seer")).toBe(0);
+    expect(count(s, "hunter")).toBe(0);
+    expect(count(s, "villager")).toBe(5);
+  });
+
+  it("can switch back to automatic", () => {
+    const s = startedWith(8, null);
+    expect(count(s, "werewolf")).toBe(2);
+    expect(count(s, "seer")).toBe(1);
+    expect(count(s, "hunter")).toBe(1);
+  });
+
+  it("refuses to start with settings that do not fit the number of players", () => {
+    let s = createGame("ABCD", "p0", "A");
+    for (let i = 1; i < 4; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `N${i}` }).state;
+    s = step(s, { type: "setRoles", playerId: "p0", config: { werewolves: 2, seer: true, hunter: false } }).state;
+    expect(() => step(s, { type: "start", playerId: "p0" })).toThrow(/fewer werewolves/);
+  });
+
+  it("a game without a seer ends the night as soon as the werewolf has voted", () => {
+    const s = startedWith(5, { werewolves: 1, seer: false, hunter: false });
+    const res = step(s, { type: "wolfVote", playerId: idOf(s, "werewolf"), targetId: idOf(s, "villager") });
+    expect(res.state.phase).toBe("day");
+  });
+
+  it("describes the split correctly for the lobby screen", () => {
+    expect(roleCounts(6, null)).toEqual({ werewolves: 1, seer: 1, hunter: 1, villagers: 3 });
+    expect(roleCounts(6, { werewolves: 2, seer: false, hunter: true })).toEqual({
+      werewolves: 2,
+      seer: 0,
+      hunter: 1,
+      villagers: 3,
+    });
+    expect(configProblem(4, defaultConfig(4))).toBeNull();
+    expect(configProblem(4, { werewolves: 3, seer: false, hunter: false })).toMatch(/fewer/);
+    expect(configProblem(2, { werewolves: 1, seer: true, hunter: true })).toMatch(/Too many/);
   });
 });
 
