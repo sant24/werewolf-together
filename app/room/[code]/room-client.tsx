@@ -1,4 +1,3 @@
-// FILE: app/room/[code]/room-client.tsx
 "use client";
 
 import { useEffect, useRef, useState } from "react";
@@ -8,6 +7,7 @@ import { createClient } from "@ably/pubsub-device";
 import type { GameEvent, PlayerView, Role, RoleConfig } from "@/game/types";
 import {
   CATEGORIES,
+  NIGHT_ORDER,
   ROLES,
   ROLE_INFO,
   configProblem,
@@ -61,6 +61,10 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
         : "The vote was tied, so nobody is eliminated";
     case "game_ended":
       return `${event.winner === "villagers" ? "The villagers" : "The werewolves"} win!`;
+    case "night_turn":
+      return null; // only used to refresh the acting player's screen
+    case "returned_to_lobby":
+      return "The host returned everyone to the lobby";
     case "role_assigned":
       return null;
   }
@@ -109,6 +113,7 @@ export default function RoomClient({ code }: { code: string }) {
     function onMessage(message: { data?: unknown }) {
       const event = message.data as GameEvent | undefined;
       if (!event) return;
+      if (event.type === "game_started") setInspected({}); // a new game: forget the last game's inspections
       if (event.type === "seer_result") {
         setInspected((prev) => ({ ...prev, [event.targetId]: event.isWerewolf }));
       }
@@ -305,9 +310,16 @@ export default function RoomClient({ code }: { code: string }) {
           <p className="text-2xl font-bold">
             {view!.winner === "villagers" ? "The villagers win!" : "The werewolves win!"}
           </p>
-          <Link href="/" className={`${primaryButton} inline-block`} onClick={() => clearSession(code)}>
-            Back to home
-          </Link>
+          {isHost ? (
+            <button className={primaryButton} disabled={busy} onClick={() => act({ type: "returnToLobby" })}>
+              Return to lobby
+            </button>
+          ) : (
+            <p className="text-neutral-400">Waiting for the host to return to the lobby…</p>
+          )}
+          <button className={secondaryButton} disabled={busy} onClick={leave}>
+            Leave room
+          </button>
         </div>
       );
     }
@@ -332,31 +344,43 @@ export default function RoomClient({ code }: { code: string }) {
     }
 
     if (view!.phase === "night") {
-      if (me.role === "werewolf") {
-        const targets = alivePlayers.filter((p) => p.role !== "werewolf");
-        return (
-          <div className="space-y-2">
+      // Roles with a night action take turns, in the order set by NIGHT_ORDER (game/roles.ts).
+      if (me.role && NIGHT_ORDER.includes(me.role)) {
+        if (!view!.myNightTurn) {
+          return (
+            <p className="text-neutral-400">
+              {view!.hasActed ? "Done. Waiting for the night to end…" : "Night falls. Wait for your turn…"}
+            </p>
+          );
+        }
+        if (me.role === "werewolf") {
+          const targets = alivePlayers.filter((p) => p.role !== "werewolf");
+          return (
+            <div className="space-y-2">
+              <Picker
+                prompt="Choose who the werewolves kill tonight:"
+                players={targets}
+                busy={busy}
+                onPick={(id) => act({ type: "wolfVote", targetId: id })}
+              />
+              {view!.hasActed && (
+                <p className="text-sm text-neutral-400">Vote sent. You can change it until all werewolves have voted.</p>
+              )}
+            </div>
+          );
+        }
+        if (me.role === "seer") {
+          return view!.hasActed ? (
+            <p className="text-neutral-400">You have inspected someone. Waiting for morning…</p>
+          ) : (
             <Picker
-              prompt="Choose who the werewolves kill tonight:"
-              players={targets}
+              prompt="Choose someone to inspect:"
+              players={others}
               busy={busy}
-              onPick={(id) => act({ type: "wolfVote", targetId: id })}
+              onPick={(id) => act({ type: "seerAction", targetId: id })}
             />
-            {view!.hasActed && <p className="text-sm text-neutral-400">Vote sent. You can change it until the night ends.</p>}
-          </div>
-        );
-      }
-      if (me.role === "seer") {
-        return view!.hasActed ? (
-          <p className="text-neutral-400">You have inspected someone. Waiting for morning…</p>
-        ) : (
-          <Picker
-            prompt="Choose someone to inspect:"
-            players={others}
-            busy={busy}
-            onPick={(id) => act({ type: "seerAction", targetId: id })}
-          />
-        );
+          );
+        }
       }
       return <p className="text-neutral-400">Night falls. Stay quiet until morning…</p>;
     }

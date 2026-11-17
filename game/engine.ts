@@ -7,7 +7,7 @@ import type {
   PlayerView,
   Role,
 } from "./types";
-import { ROLES, buildRoles, configProblem, defaultConfig } from "./roles";
+import { NIGHT_ORDER, ROLES, buildRoles, configProblem, defaultConfig } from "./roles";
 
 export class EngineError extends Error {
   constructor(message: string) {
@@ -86,13 +86,16 @@ export function transition(
       seerInspect(next, action, events, rng);
       break;
     case "hunterAction":
-      hunterShoot(next, action, events);
+      hunterShoot(next, action, events, rng);
       break;
     case "startVote":
       startVote(next, action, events);
       break;
     case "vote":
-      vote(next, action, events);
+      vote(next, action, events, rng);
+      break;
+    case "returnToLobby":
+      returnToLobby(next, action, events);
       break;
   }
 
@@ -120,12 +123,30 @@ function join(s: GameState, a: OF<"join">, events: GameEvent[]) {
 }
 
 function leave(s: GameState, a: OF<"leave">, events: GameEvent[]) {
-  if (s.phase !== "lobby") fail("You cannot leave once the game has started");
+  if (s.phase !== "lobby" && s.phase !== "ended") fail("You cannot leave while a game is in progress");
   if (!s.players.some((p) => p.id === a.playerId)) fail("You are not in this room");
 
   s.players = s.players.filter((p) => p.id !== a.playerId);
   if (s.hostId === a.playerId) s.hostId = s.players[0]?.id ?? "";
   events.push({ type: "player_left", to: "all", playerId: a.playerId });
+}
+
+/** After a game ends, the host puts everyone back in the lobby (players and role settings are kept). */
+function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]) {
+  if (s.phase !== "ended") fail("The game is not over yet");
+  if (a.playerId !== s.hostId) fail("Only the host can return to the lobby");
+
+  s.phase = "lobby";
+  s.round = 0;
+  s.winner = null;
+  s.votes = {};
+  s.hunterShot = null;
+  s.nightState = emptyNight();
+  for (const p of s.players) {
+    p.role = null;
+    p.alive = true;
+  }
+  events.push({ type: "returned_to_lobby", to: "all" });
 }
 
 function setRoles(s: GameState, a: OF<"setRoles">, events: GameEvent[]) {
@@ -171,25 +192,27 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
     });
   }
 
-  beginNight(s, events);
+  beginNight(s, events, rng);
 }
 
 // ---------------------------------------------------------------------------
 // Night
 // ---------------------------------------------------------------------------
 
-function beginNight(s: GameState, events: GameEvent[]) {
+function beginNight(s: GameState, events: GameEvent[], rng: Rng) {
   s.phase = "night";
   s.round += 1;
   s.nightState = emptyNight();
   s.votes = {};
   events.push({ type: "night_started", to: "all", round: s.round });
+  advanceNight(s, events, rng, true); // open the first turn (skipping roles nobody plays)
 }
 
 function nightActor(s: GameState, playerId: string, role: Role): Player {
   if (s.phase !== "night") fail("It is not night");
   const actor = requireAlive(s, playerId);
   if (actor.role !== role) fail(`Only the ${role} can do that`);
+  if (NIGHT_ORDER[s.nightState.step] !== role) fail(`It is not the ${role}'s turn`);
   return actor;
 }
 
@@ -198,8 +221,8 @@ function wolfVote(s: GameState, a: OF<"wolfVote">, events: GameEvent[], rng: Rng
   const target = requireTarget(s, a.targetId);
   if (target.role === "werewolf") fail("Werewolves cannot target each other");
 
-  s.nightState.wolfVotes[a.playerId] = target.id; // wolves may change their vote until the night resolves
-  resolveNightIfReady(s, events, rng);
+  s.nightState.wolfVotes[a.playerId] = target.id; // wolves may change their vote until all have voted
+  advanceNight(s, events, rng);
 }
 
 function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng: Rng) {
@@ -215,23 +238,47 @@ function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng
     targetId: target.id,
     isWerewolf: target.role === "werewolf",
   });
-  resolveNightIfReady(s, events, rng);
+  advanceNight(s, events, rng);
 }
 
-/** The night ends as soon as every living werewolf and the seer (if alive) have acted. */
-function resolveNightIfReady(s: GameState, events: GameEvent[], rng: Rng) {
-  const wolves = alive(s, "werewolf");
-  if (!wolves.every((w) => s.nightState.wolfVotes[w.id])) return;
-  if (!alive(s, "seer").every((seer) => s.nightState.seerTargets[seer.id])) return;
+/** True when every living player of this role has finished their night action. */
+function roleDone(s: GameState, role: Role): boolean {
+  const actors = alive(s, role);
+  if (role === "werewolf") return actors.every((p) => s.nightState.wolfVotes[p.id]);
+  if (role === "seer") return actors.every((p) => s.nightState.seerTargets[p.id]);
+  return true; // roles without a night action never hold up the night
+}
 
-  const counts = tally(s.nightState.wolfVotes);
-  const top = topTargets(counts);
-  const victimId = top[Math.floor(rng() * top.length)]; // wolf split votes: random among tied
+/**
+ * Moves the night on to the next role in NIGHT_ORDER that still has someone to act (roles
+ * nobody plays are skipped). After the last role, the night resolves. The players whose turn
+ * begins get a private "night_turn" event so their screen updates straight away.
+ */
+function advanceNight(s: GameState, events: GameEvent[], rng: Rng, announce = false) {
+  const from = s.nightState.step;
+  while (s.nightState.step < NIGHT_ORDER.length && roleDone(s, NIGHT_ORDER[s.nightState.step])) {
+    s.nightState.step += 1;
+  }
 
-  kill(s, victimId);
+  if (s.nightState.step >= NIGHT_ORDER.length) {
+    resolveNight(s, events, rng);
+    return;
+  }
+  if (announce || s.nightState.step !== from) {
+    for (const player of alive(s, NIGHT_ORDER[s.nightState.step])) {
+      events.push({ type: "night_turn", to: player.id });
+    }
+  }
+}
+
+function resolveNight(s: GameState, events: GameEvent[], rng: Rng) {
+  const top = topTargets(tally(s.nightState.wolfVotes));
+  const victimId = top.length > 0 ? top[Math.floor(rng() * top.length)] : null; // split votes: random among tied
+
+  if (victimId) kill(s, victimId);
   events.push({ type: "night_result", to: "all", killedId: victimId });
 
-  afterDeath(s, events, victimId, "day");
+  afterDeath(s, events, victimId, "day", rng);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +294,7 @@ function afterDeath(
   events: GameEvent[],
   deadId: string | null,
   next: "day" | "night",
+  rng: Rng,
 ) {
   const dead = deadId ? s.players.find((p) => p.id === deadId) : undefined;
   if (dead?.role === "hunter") {
@@ -256,36 +304,36 @@ function afterDeath(
     events.push({ type: "hunter_died", to: "all", hunterId: dead.id });
     return;
   }
-  proceed(s, events, next);
+  proceed(s, events, next, rng);
 }
 
 /** Checks for a winner, otherwise moves on to the day discussion or the next night. */
-function proceed(s: GameState, events: GameEvent[], next: "day" | "night") {
+function proceed(s: GameState, events: GameEvent[], next: "day" | "night", rng: Rng) {
   if (checkWin(s, events)) return;
   if (next === "day") s.phase = "day";
-  else beginNight(s, events);
+  else beginNight(s, events, rng);
 }
 
- function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[]) {
-     const pending = s.hunterShot;
-     if (s.phase !== "hunterShot" || !pending) fail("No hunter is waiting to shoot");
-     if (a.playerId !== pending.hunterIds[0]) fail("Only the dead hunter can shoot");
-     const target = requireTarget(s, a.targetId);
+function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], rng: Rng) {
+  const pending = s.hunterShot;
+  if (s.phase !== "hunterShot" || !pending) fail("No hunter is waiting to shoot");
+  if (a.playerId !== pending.hunterIds[0]) fail("Only the dead hunter can shoot");
+  const target = requireTarget(s, a.targetId);
 
-     kill(s, target.id);
-     events.push({ type: "hunter_shot", to: "all", hunterId: a.playerId, targetId: target.id });
+  kill(s, target.id);
+  events.push({ type: "hunter_shot", to: "all", hunterId: a.playerId, targetId: target.id });
 
-     pending.hunterIds.shift();
-     if (target.role === "hunter") {
-       // The shot killed another hunter, who now gets a shot too.
-       pending.hunterIds.push(target.id);
-       events.push({ type: "hunter_died", to: "all", hunterId: target.id });
-     }
-     if (pending.hunterIds.length > 0) return; // the next dead hunter shoots
+  pending.hunterIds.shift();
+  if (target.role === "hunter") {
+    // The shot killed another hunter, who now gets a shot too.
+    pending.hunterIds.push(target.id);
+    events.push({ type: "hunter_died", to: "all", hunterId: target.id });
+  }
+  if (pending.hunterIds.length > 0) return; // the next dead hunter shoots
 
-     s.hunterShot = null;
-     proceed(s, events, pending.next);
-   }
+  s.hunterShot = null;
+  proceed(s, events, pending.next, rng);
+}
 
 // ---------------------------------------------------------------------------
 // Day and vote
@@ -303,7 +351,7 @@ function startVote(s: GameState, a: OF<"startVote">, events: GameEvent[]) {
   events.push({ type: "vote_started", to: "all" });
 }
 
-function vote(s: GameState, a: OF<"vote">, events: GameEvent[]) {
+function vote(s: GameState, a: OF<"vote">, events: GameEvent[], rng: Rng) {
   if (s.phase !== "vote") fail("It is not time to vote");
   requireAlive(s, a.playerId);
   const target = requireTarget(s, a.targetId);
@@ -321,7 +369,7 @@ function vote(s: GameState, a: OF<"vote">, events: GameEvent[]) {
   if (eliminatedId) kill(s, eliminatedId);
   events.push({ type: "vote_result", to: "all", eliminatedId, tally: counts });
 
-  afterDeath(s, events, eliminatedId, "night");
+  afterDeath(s, events, eliminatedId, "night", rng);
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +414,9 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
     }
   }
 
+  const myNightTurn =
+    s.phase === "night" && !!me?.alive && NIGHT_ORDER[s.nightState.step] === me.role;
+
   return {
     code: s.code,
     hostId: s.hostId,
@@ -380,6 +431,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
       role: canSeeRole(p) ? p.role : null,
     })),
     hasActed,
+    myNightTurn,
     roleConfig: s.roleConfig ?? null,
     hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterIds[0] } : null,
   };
@@ -390,7 +442,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
 // ---------------------------------------------------------------------------
 
 function emptyNight(): NightState {
-  return { wolfVotes: {}, seerTargets: {} };
+  return { step: 0, wolfVotes: {}, seerTargets: {} };
 }
 
 function cleanName(raw: string): string {

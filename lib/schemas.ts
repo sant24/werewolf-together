@@ -34,6 +34,7 @@ const targetId = z.string().min(1, "Target is required").max(40, "Invalid target
 export const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("setRoles"), config: roleConfigSchema.nullable() }),
   z.object({ type: z.literal("start") }),
+  z.object({ type: z.literal("returnToLobby") }),
   z.object({ type: z.literal("leave") }),
   z.object({ type: z.literal("startVote") }),
   z.object({ type: z.literal("wolfVote"), targetId }),

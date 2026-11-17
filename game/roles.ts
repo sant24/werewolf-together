@@ -1,7 +1,7 @@
 import type { Category, Role, RoleConfig } from "./types";
+
 /** Pure role logic, shared by the engine (server) and the lobby screen (browser). */
 
-/** Automatic split: 1 werewolf per 4 players (min 1), a seer, and a hunter from 5 players. */
 export const CATEGORIES: { id: Category; label: string }[] = [
   { id: "evil", label: "Evil" },
   { id: "neutralKiller", label: "Neutral Killer" },
@@ -21,6 +21,13 @@ export const ROLE_INFO: Record<Role, { label: string; category: Category }> = {
 };
 
 export const ROLES = Object.keys(ROLE_INFO) as Role[];
+
+/**
+ * The order roles act at night, one role at a time. Reorder this list to change the order.
+ * A role is skipped automatically when none of its players are alive, and roles that are not
+ * listed (villager, hunter) have no night action.
+ */
+export const NIGHT_ORDER: Role[] = ["werewolf", "seer"];
 
 export const rolesIn = (category: Category): Role[] =>
   ROLES.filter((role) => ROLE_INFO[role].category === category);

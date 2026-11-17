@@ -1,5 +1,3 @@
-// FILE: lib/client-api.ts
-// Browser-side helpers: remembers who you are in each room and talks to the API routes.
 import type { PlayerView, RoleConfig } from "@/game/types";
 
 export interface Session {
@@ -18,6 +16,7 @@ export interface JoinResult {
 export type ClientAction =
   | { type: "setRoles"; config: RoleConfig | null }
   | { type: "start" }
+  | { type: "returnToLobby" }
   | { type: "leave" }
   | { type: "startVote" }
   | { type: "wolfVote" | "seerAction" | "hunterAction" | "vote"; targetId: string };

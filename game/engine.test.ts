@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { createGame, transition, viewFor, EngineError } from "./engine";
 import type { Action, GameState, Role, RoleConfig } from "./types";
-import { configProblem, defaultConfig } from "./roles";
+import { NIGHT_ORDER, configProblem, defaultConfig } from "./roles";
 
 const rng = () => 0; // deterministic
 
@@ -248,13 +248,113 @@ describe("night", () => {
   });
 
   it("rejects illegal night actions", () => {
-    const s = startedGame(4);
+    let s = startedGame(4);
     const wolf = idOf(s, "werewolf");
+    const seer = idOf(s, "seer");
     const villager = idOf(s, "villager");
     expect(() => step(s, { type: "wolfVote", playerId: villager, targetId: wolf })).toThrow(/werewolf can/);
     expect(() => step(s, { type: "wolfVote", playerId: wolf, targetId: wolf })).toThrow(/each other/);
-    expect(() => step(s, { type: "seerAction", playerId: idOf(s, "seer"), targetId: idOf(s, "seer") })).toThrow(/yourself/);
     expect(() => step(s, { type: "vote", playerId: wolf, targetId: villager })).toThrow(/time to vote/);
+
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: villager }).state; // now it is the seer's turn
+    expect(() => step(s, { type: "seerAction", playerId: seer, targetId: seer })).toThrow(/yourself/);
+  });
+});
+
+describe("night order", () => {
+  // These tests assume NIGHT_ORDER is ["werewolf", "seer"]. If you reorder it, update them.
+  it("lets only the role whose turn it is act", () => {
+    let s = startedGame(4);
+    const wolf = idOf(s, "werewolf");
+    const seer = idOf(s, "seer");
+    const villager = idOf(s, "villager");
+
+    expect(NIGHT_ORDER).toEqual(["werewolf", "seer"]);
+    expect(() => step(s, { type: "seerAction", playerId: seer, targetId: wolf })).toThrow(/turn/);
+    expect(viewFor(s, wolf).myNightTurn).toBe(true);
+    expect(viewFor(s, seer).myNightTurn).toBe(false);
+
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: villager }).state;
+    expect(viewFor(s, wolf).myNightTurn).toBe(false);
+    expect(viewFor(s, seer).myNightTurn).toBe(true);
+    expect(() => step(s, { type: "wolfVote", playerId: wolf, targetId: villager })).toThrow(/turn/);
+  });
+
+  it("tells the players whose turn begins, privately", () => {
+    let lobby = createGame("ABCD", "p0", "A");
+    for (let i = 1; i < 4; i++) lobby = step(lobby, { type: "join", playerId: `p${i}`, name: `N${i}` }).state;
+    const started = step(lobby, { type: "start", playerId: "p0" });
+    const wolf = idOf(started.state, "werewolf");
+    const seer = idOf(started.state, "seer");
+    expect(started.events.filter((e) => e.type === "night_turn")).toEqual([{ type: "night_turn", to: wolf }]);
+
+    const res = step(started.state, { type: "wolfVote", playerId: wolf, targetId: idOf(started.state, "villager") });
+    expect(res.events.filter((e) => e.type === "night_turn")).toEqual([{ type: "night_turn", to: seer }]);
+  });
+
+  it("skips a dead role on later nights", () => {
+    let s = startedGame(5);
+    const wolf = idOf(s, "werewolf");
+    const seer = idOf(s, "seer");
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: seer }).state;
+    s = step(s, { type: "seerAction", playerId: seer, targetId: wolf }).state; // the seer dies at dawn
+    expect(s.phase).toBe("day");
+
+    s = openVote(s);
+    const [v1, v2] = [idOf(s, "villager", 0), idOf(s, "villager", 1)];
+    const hunter = idOf(s, "hunter");
+    s = step(s, { type: "vote", playerId: wolf, targetId: v1 }).state;
+    s = step(s, { type: "vote", playerId: v1, targetId: v2 }).state;
+    s = step(s, { type: "vote", playerId: v2, targetId: hunter }).state;
+    s = step(s, { type: "vote", playerId: hunter, targetId: wolf }).state; // one vote each: a tie
+    expect(s.phase).toBe("night");
+    expect(s.round).toBe(2);
+
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: v1 }).state;
+    expect(s.phase).toBe("day"); // no seer left, so the night ended right after the werewolf
+  });
+});
+
+describe("returning to the lobby", () => {
+  const config: RoleConfig = { werewolf: 1, seer: 1, hunter: 0, villager: 2 };
+
+  /** Plays a 4-player game to the end: the villagers vote out the werewolf. */
+  function finishedGame(): GameState {
+    const { s: afterNight, wolf, seer } = finishNightOne(startedWith(4, config));
+    let s = openVote(afterNight);
+    const villager = idOf(s, "villager");
+    s = step(s, { type: "vote", playerId: wolf, targetId: villager }).state;
+    s = step(s, { type: "vote", playerId: seer, targetId: wolf }).state;
+    return step(s, { type: "vote", playerId: villager, targetId: wolf }).state;
+  }
+
+  it("lets the host reset a finished game, keeping the players and role settings", () => {
+    const ended = finishedGame();
+    expect(ended.phase).toBe("ended");
+
+    const res = step(ended, { type: "returnToLobby", playerId: "p0" });
+    expect(res.state.phase).toBe("lobby");
+    expect(res.state.round).toBe(0);
+    expect(res.state.winner).toBeNull();
+    expect(res.state.players).toHaveLength(4);
+    expect(res.state.players.every((p) => p.alive && p.role === null)).toBe(true);
+    expect(res.state.roleConfig).toEqual(config);
+    expect(res.events.find((e) => e.type === "returned_to_lobby")).toBeDefined();
+
+    // ...and a new game can start straight away.
+    expect(step(res.state, { type: "start", playerId: "p0" }).state.phase).toBe("night");
+  });
+
+  it("only works for the host, and only after the game is over", () => {
+    expect(() => step(finishedGame(), { type: "returnToLobby", playerId: "p1" })).toThrow(/host/);
+    expect(() => step(startedGame(4), { type: "returnToLobby", playerId: "p0" })).toThrow(/not over/);
+  });
+
+  it("lets players leave after the game, passing the host role on if needed", () => {
+    const ended = finishedGame();
+    expect(step(ended, { type: "leave", playerId: "p1" }).state.players).toHaveLength(3);
+    expect(step(ended, { type: "leave", playerId: "p0" }).state.hostId).toBe("p1");
+    expect(() => step(startedGame(4), { type: "leave", playerId: "p1" })).toThrow(/in progress/);
   });
 });
 
@@ -298,6 +398,7 @@ describe("hunter", () => {
 
     expect(s.phase).toBe("hunterShot");
     expect(s.hunterShot).toEqual({ hunterIds: [hunter], next: "night" });
+
     const res = step(s, { type: "hunterAction", playerId: hunter, targetId: idOf(s, "villager") });
     expect(res.state.phase).toBe("night");
     expect(res.state.round).toBe(2);
