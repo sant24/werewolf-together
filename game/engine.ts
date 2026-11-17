@@ -141,6 +141,9 @@ function setRoles(s: GameState, a: OF<"setRoles">, events: GameEvent[]) {
       }
     }
   }
+  // Whether the settings fit is checked when the game starts, because players can still join.
+  s.roleConfig = config;
+  events.push({ type: "roles_updated", to: "all", config });
 }
 
 function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {

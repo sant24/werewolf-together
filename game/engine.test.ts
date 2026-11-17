@@ -265,7 +265,7 @@ describe("hunter", () => {
     const res = playNight(s, hunter);
 
     expect(res.state.phase).toBe("hunterShot");
-    expect(res.state.hunterShot).toEqual({ hunterId: hunter, next: "day" });
+    expect(res.state.hunterShot).toEqual({ hunterIds: [hunter], next: "day" });
     expect(res.events.find((e) => e.type === "hunter_died")).toMatchObject({ hunterId: hunter });
 
     const villager = idOf(res.state, "villager");
@@ -297,8 +297,7 @@ describe("hunter", () => {
     s = everyoneVotes(s, hunter, wolf);
 
     expect(s.phase).toBe("hunterShot");
-    expect(s.hunterShot).toEqual({ hunterId: hunter, next: "night" });
-
+    expect(s.hunterShot).toEqual({ hunterIds: [hunter], next: "night" });
     const res = step(s, { type: "hunterAction", playerId: hunter, targetId: idOf(s, "villager") });
     expect(res.state.phase).toBe("night");
     expect(res.state.round).toBe(2);
