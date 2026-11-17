@@ -1,48 +1,64 @@
-import type { Role, RoleConfig } from "./types";
-
+import type { Category, Role, RoleConfig } from "./types";
 /** Pure role logic, shared by the engine (server) and the lobby screen (browser). */
 
 /** Automatic split: 1 werewolf per 4 players (min 1), a seer, and a hunter from 5 players. */
+export const CATEGORIES: { id: Category; label: string }[] = [
+  { id: "evil", label: "Evil" },
+  { id: "neutralKiller", label: "Neutral Killer" },
+  { id: "neutral", label: "Neutral" },
+  { id: "good", label: "Good" },
+];
+
+/**
+ * Every role in the game. To add a role: add its name to the Role type in types.ts, add an
+ * entry here, then write its behaviour in engine.ts.
+ */
+export const ROLE_INFO: Record<Role, { label: string; category: Category }> = {
+  werewolf: { label: "Werewolf", category: "evil" },
+  seer: { label: "Seer", category: "good" },
+  hunter: { label: "Hunter", category: "good" },
+  villager: { label: "Villager", category: "good" },
+};
+
+export const ROLES = Object.keys(ROLE_INFO) as Role[];
+
+export const rolesIn = (category: Category): Role[] =>
+  ROLES.filter((role) => ROLE_INFO[role].category === category);
+
+export function totalRoles(config: RoleConfig): number {
+  return ROLES.reduce((sum, role) => sum + config[role], 0);
+}
+
+export function categoryTotal(config: RoleConfig, category: Category): number {
+  return rolesIn(category).reduce((sum, role) => sum + config[role], 0);
+}
+
+/** Automatic split: 1 werewolf per 4 players (min 1), a seer, a hunter from 5 players. */
 export function defaultConfig(playerCount: number): RoleConfig {
-  return {
-    werewolves: Math.max(1, Math.floor(playerCount / 4)),
-    seer: true,
-    hunter: playerCount >= 5,
-  };
+  const werewolf = Math.max(1, Math.floor(playerCount / 4));
+  const seer = 1;
+  const hunter = playerCount >= 5 ? 1 : 0;
+  const villager = Math.max(0, playerCount - werewolf - seer - hunter);
+  return { werewolf, seer, hunter, villager };
 }
 
 /** What is wrong with these settings for this many players, or null if they are fine. */
 export function configProblem(playerCount: number, config: RoleConfig): string | null {
-  if (!Number.isInteger(config.werewolves) || config.werewolves < 1) {
-    return "There must be at least 1 werewolf";
+  const total = totalRoles(config);
+  if (total !== playerCount) {
+    return `Roles add up to ${total}, but there are ${playerCount} players`;
   }
-  const special = config.werewolves + (config.seer ? 1 : 0) + (config.hunter ? 1 : 0);
-  if (special > playerCount) return "Too many roles for this number of players";
-  if (config.werewolves * 2 >= playerCount) {
-    return "There must be fewer werewolves than other players";
-  }
+  const killers = categoryTotal(config, "evil") + categoryTotal(config, "neutralKiller");
+  if (killers < 1) return "Add at least 1 evil or neutral killer role";
+  // If everyone were a werewolf there would be nobody left to kill and the night could never end.
+  if (config.werewolf >= playerCount) return "At least one player must not be a werewolf";
   return null;
 }
 
-/** How many of each role the game will have. Villagers fill every remaining place. */
-export function roleCounts(playerCount: number, config: RoleConfig | null) {
-  const c = config ?? defaultConfig(playerCount);
-  const seer = c.seer ? 1 : 0;
-  const hunter = c.hunter ? 1 : 0;
-  return {
-    werewolves: c.werewolves,
-    seer,
-    hunter,
-    villagers: Math.max(0, playerCount - c.werewolves - seer - hunter),
-  };
-}
-
-export function buildRoles(playerCount: number, config: RoleConfig | null): Role[] {
-  const counts = roleCounts(playerCount, config);
+export function buildRoles(config: RoleConfig): Role[] {
   const roles: Role[] = [];
-  for (let i = 0; i < counts.werewolves; i++) roles.push("werewolf");
-  for (let i = 0; i < counts.seer; i++) roles.push("seer");
-  for (let i = 0; i < counts.hunter; i++) roles.push("hunter");
-  for (let i = 0; i < counts.villagers; i++) roles.push("villager");
+  for (const role of ROLES) {
+    for (let i = 0; i < config[role]; i++) roles.push(role);
+  }
   return roles;
 }

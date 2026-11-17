@@ -6,7 +6,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@ably/pubsub-device";
 import type { GameEvent, PlayerView, Role, RoleConfig } from "@/game/types";
-import { configProblem, defaultConfig, roleCounts } from "@/game/roles";
+import {
+  CATEGORIES,
+  ROLES,
+  ROLE_INFO,
+  configProblem,
+  defaultConfig,
+  rolesIn,
+  totalRoles,
+} from "@/game/roles";
 import {
   clearSession,
   fetchView,
@@ -20,15 +28,10 @@ import {
 
 type Player = PlayerView["players"][number];
 
-const ROLE_LABEL: Record<Role, string> = {
-  villager: "Villager",
-  werewolf: "Werewolf",
-  seer: "Seer",
-  hunter: "Hunter",
-};
+const ROLE_LABEL = Object.fromEntries(ROLES.map((role) => [role, ROLE_INFO[role].label])) as Record<Role, string>;
 
 const MIN_PLAYERS = 4; // keep in sync with game/engine.ts
-const MAX_WEREWOLVES = 9; // keep in sync with lib/schemas.ts
+const MAX_PER_ROLE = 20; // keep in sync with MAX_PLAYERS in game/engine.ts
 
 function describeEvent(event: GameEvent, nameOf: (id: string) => string): string | null {
   switch (event.type) {
@@ -497,16 +500,11 @@ function RoleSettings({
   onChange: (config: RoleConfig | null) => void;
 }) {
   const effective = config ?? defaultConfig(playerCount);
-  const counts = roleCounts(playerCount, config);
+  const total = totalRoles(effective);
   const problem = playerCount >= MIN_PLAYERS ? configProblem(playerCount, effective) : null;
 
-  const summary = [
-    `${counts.werewolves} ${counts.werewolves === 1 ? "werewolf" : "werewolves"}`,
-    counts.seer ? "1 seer" : null,
-    counts.hunter ? "1 hunter" : null,
-    `${counts.villagers} ${counts.villagers === 1 ? "villager" : "villagers"}`,
-  ]
-    .filter(Boolean)
+  const summary = ROLES.filter((role) => effective[role] > 0)
+    .map((role) => `${effective[role]} ${ROLE_INFO[role].label}`)
     .join(", ");
 
   if (!isHost) {
@@ -518,59 +516,64 @@ function RoleSettings({
     );
   }
 
+  function setCount(role: Role, count: number) {
+    onChange({ ...effective, [role]: Math.min(MAX_PER_ROLE, Math.max(0, count)) });
+  }
+
   return (
-    <div className="space-y-3 rounded-lg border border-neutral-800 p-3">
+    <div className="space-y-4 rounded-lg border border-neutral-800 p-3">
       <div className="flex items-center justify-between">
         <span className="text-sm font-semibold">Roles</span>
         <span className="text-xs text-neutral-500">{config ? "Custom" : "Automatic"}</span>
       </div>
 
-      <div className="flex items-center justify-between">
-        <span>Werewolves</span>
-        <div className="flex items-center gap-3">
-          <button
-            className={stepButton}
-            disabled={busy || effective.werewolves <= 1}
-            onClick={() => onChange({ ...effective, werewolves: effective.werewolves - 1 })}
-          >
-            −
-          </button>
-          <span className="w-5 text-center">{effective.werewolves}</span>
-          <button
-            className={stepButton}
-            disabled={busy || effective.werewolves >= MAX_WEREWOLVES}
-            onClick={() => onChange({ ...effective, werewolves: effective.werewolves + 1 })}
-          >
-            +
-          </button>
-        </div>
-      </div>
-
-      <label className="flex items-center justify-between">
-        <span>Seer</span>
-        <input
-          type="checkbox"
-          className="h-5 w-5"
-          checked={effective.seer}
-          disabled={busy}
-          onChange={(e) => onChange({ ...effective, seer: e.target.checked })}
-        />
-      </label>
-
-      <label className="flex items-center justify-between">
-        <span>Hunter</span>
-        <input
-          type="checkbox"
-          className="h-5 w-5"
-          checked={effective.hunter}
-          disabled={busy}
-          onChange={(e) => onChange({ ...effective, hunter: e.target.checked })}
-        />
-      </label>
+      {CATEGORIES.map((category) => {
+        const roles = rolesIn(category.id);
+        return (
+          <div key={category.id} className="space-y-2">
+            <p className="text-xs uppercase tracking-widest text-neutral-500">{category.label}</p>
+            {roles.length === 0 ? (
+              <p className="text-sm text-neutral-600">No roles in this group yet</p>
+            ) : (
+              roles.map((role) => (
+                <div key={role} className="flex items-center justify-between">
+                  <span>{ROLE_INFO[role].label}</span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      className={stepButton}
+                      disabled={busy || effective[role] <= 0}
+                      onClick={() => setCount(role, effective[role] - 1)}
+                    >
+                      −
+                    </button>
+                    <span className="w-6 text-center">{effective[role]}</span>
+                    <button
+                      className={stepButton}
+                      disabled={busy || effective[role] >= MAX_PER_ROLE}
+                      onClick={() => setCount(role, effective[role] + 1)}
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        );
+      })}
 
       <p className="text-sm text-neutral-400">
-        With {playerCount} {playerCount === 1 ? "player" : "players"}: {summary}
+        Total: {total} of {playerCount} {playerCount === 1 ? "player" : "players"}
       </p>
+      {total !== playerCount && (
+        <button
+          className="text-sm text-neutral-300 underline"
+          disabled={busy}
+          onClick={() => setCount("villager", effective.villager + playerCount - total)}
+        >
+          Set villagers to fill the gap
+        </button>
+      )}
       {problem && <p className="text-sm text-amber-400">{problem}</p>}
       {config && (
         <button className="text-sm text-neutral-400 underline" disabled={busy} onClick={() => onChange(null)}>

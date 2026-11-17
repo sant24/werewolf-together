@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { createGame, transition, viewFor, EngineError } from "./engine";
 import type { Action, GameState, Role, RoleConfig } from "./types";
-import { configProblem, defaultConfig, roleCounts } from "./roles";
+import { configProblem, defaultConfig } from "./roles";
 
 const rng = () => 0; // deterministic
 
@@ -114,13 +114,21 @@ describe("role assignment", () => {
 
 describe("role settings", () => {
   const count = (s: GameState, r: Role) => s.players.filter((p) => p.role === r).length;
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ werewolf: 0, seer: 0, hunter: 0, villager: 0, ...c });
+
+  /** A lobby with n players where the host has set `config`, ready for a start attempt. */
+  function lobbyWith(n: number, config: RoleConfig | null): GameState {
+    let s = createGame("ABCD", "p0", "Player0");
+    for (let i = 1; i < n; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
+    return step(s, { type: "setRoles", playerId: "p0", config }).state;
+  }
 
   it("lets only the host change them, and only in the lobby", () => {
     let s = createGame("ABCD", "p0", "A");
     s = step(s, { type: "join", playerId: "p1", name: "B" }).state;
-    const config = { werewolves: 1, seer: false, hunter: false };
+    const config = full({ werewolf: 1, villager: 3 });
     expect(() => step(s, { type: "setRoles", playerId: "p1", config })).toThrow(/host/);
-    expect(() => step(s, { type: "setRoles", playerId: "p0", config: { ...config, werewolves: 0 } })).toThrow(/werewolves/);
+    expect(() => step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: -1 }) })).toThrow(/Invalid number/);
 
     const res = step(s, { type: "setRoles", playerId: "p0", config });
     expect(res.state.roleConfig).toEqual(config);
@@ -132,7 +140,7 @@ describe("role settings", () => {
   });
 
   it("uses the host's custom split when the game starts", () => {
-    const s = startedWith(8, { werewolves: 3, seer: false, hunter: false });
+    const s = startedWith(8, full({ werewolf: 3, villager: 5 }));
     expect(count(s, "werewolf")).toBe(3);
     expect(count(s, "seer")).toBe(0);
     expect(count(s, "hunter")).toBe(0);
@@ -144,32 +152,74 @@ describe("role settings", () => {
     expect(count(s, "werewolf")).toBe(2);
     expect(count(s, "seer")).toBe(1);
     expect(count(s, "hunter")).toBe(1);
+    expect(count(s, "villager")).toBe(4);
   });
 
-  it("refuses to start with settings that do not fit the number of players", () => {
-    let s = createGame("ABCD", "p0", "A");
-    for (let i = 1; i < 4; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `N${i}` }).state;
-    s = step(s, { type: "setRoles", playerId: "p0", config: { werewolves: 2, seer: true, hunter: false } }).state;
-    expect(() => step(s, { type: "start", playerId: "p0" })).toThrow(/fewer werewolves/);
+  it("refuses to start when the roles do not add up to the number of players", () => {
+    const s = lobbyWith(4, full({ werewolf: 1, villager: 2 }));
+    expect(() => step(s, { type: "start", playerId: "p0" })).toThrow(/add up to 3/);
+  });
+
+  it("refuses to start without an evil or neutral killer role", () => {
+    const s = lobbyWith(4, full({ seer: 1, villager: 3 }));
+    expect(() => step(s, { type: "start", playerId: "p0" })).toThrow(/at least 1 evil/);
+  });
+
+  it("refuses to start when everyone would be a werewolf", () => {
+    const s = lobbyWith(4, full({ werewolf: 4 }));
+    expect(() => step(s, { type: "start", playerId: "p0" })).toThrow(/not be a werewolf/);
   });
 
   it("a game without a seer ends the night as soon as the werewolf has voted", () => {
-    const s = startedWith(5, { werewolves: 1, seer: false, hunter: false });
+    const s = startedWith(5, full({ werewolf: 1, villager: 4 }));
     const res = step(s, { type: "wolfVote", playerId: idOf(s, "werewolf"), targetId: idOf(s, "villager") });
     expect(res.state.phase).toBe("day");
   });
 
-  it("describes the split correctly for the lobby screen", () => {
-    expect(roleCounts(6, null)).toEqual({ werewolves: 1, seer: 1, hunter: 1, villagers: 3 });
-    expect(roleCounts(6, { werewolves: 2, seer: false, hunter: true })).toEqual({
-      werewolves: 2,
-      seer: 0,
-      hunter: 1,
-      villagers: 3,
-    });
-    expect(configProblem(4, defaultConfig(4))).toBeNull();
-    expect(configProblem(4, { werewolves: 3, seer: false, hunter: false })).toMatch(/fewer/);
-    expect(configProblem(2, { werewolves: 1, seer: true, hunter: true })).toMatch(/Too many/);
+  it("checks settings with configProblem and defaultConfig", () => {
+    expect(defaultConfig(8)).toEqual({ werewolf: 2, seer: 1, hunter: 1, villager: 4 });
+    expect(configProblem(8, defaultConfig(8))).toBeNull();
+    expect(configProblem(8, full({ werewolf: 1, villager: 6 }))).toMatch(/add up to 7/);
+    expect(configProblem(4, full({ villager: 4 }))).toMatch(/at least 1 evil/);
+  });
+});
+
+describe("several copies of a role", () => {
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ werewolf: 0, seer: 0, hunter: 0, villager: 0, ...c });
+
+  it("the night waits for every living seer", () => {
+    let s = startedWith(6, full({ werewolf: 1, seer: 2, villager: 3 }));
+    const wolf = idOf(s, "werewolf");
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: idOf(s, "villager") }).state;
+    s = step(s, { type: "seerAction", playerId: idOf(s, "seer", 0), targetId: wolf }).state;
+    expect(s.phase).toBe("night"); // the second seer has not acted yet
+    expect(viewFor(s, idOf(s, "seer", 0)).hasActed).toBe(true);
+    expect(viewFor(s, idOf(s, "seer", 1)).hasActed).toBe(false);
+
+    s = step(s, { type: "seerAction", playerId: idOf(s, "seer", 1), targetId: wolf }).state;
+    expect(s.phase).toBe("day");
+  });
+
+  it("a hunter shot that kills another hunter gives that hunter a shot too", () => {
+    const s = startedWith(6, full({ werewolf: 1, hunter: 2, villager: 3 }));
+    const wolf = idOf(s, "werewolf");
+    const [hunterA, hunterB] = [idOf(s, "hunter", 0), idOf(s, "hunter", 1)];
+
+    // Night: the wolf kills hunter A (there is no seer, so the night ends right away).
+    let res = step(s, { type: "wolfVote", playerId: wolf, targetId: hunterA });
+    expect(res.state.phase).toBe("hunterShot");
+
+    // A shoots hunter B: the game stays paused so B can shoot.
+    res = step(res.state, { type: "hunterAction", playerId: hunterA, targetId: hunterB });
+    expect(res.state.phase).toBe("hunterShot");
+    expect(res.state.hunterShot).toEqual({ hunterIds: [hunterB], next: "day" });
+    expect(() => step(res.state, { type: "hunterAction", playerId: hunterA, targetId: wolf })).toThrow(/dead hunter/);
+
+    // B shoots a villager: now the day begins.
+    res = step(res.state, { type: "hunterAction", playerId: hunterB, targetId: idOf(res.state, "villager") });
+    expect(res.state.phase).toBe("day");
+    expect(res.state.hunterShot).toBeNull();
+    expect(res.state.players.filter((p) => p.alive)).toHaveLength(3);
   });
 });
 

@@ -7,7 +7,7 @@ import type {
   PlayerView,
   Role,
 } from "./types";
-import { buildRoles, configProblem, defaultConfig } from "./roles";
+import { ROLES, buildRoles, configProblem, defaultConfig } from "./roles";
 
 export class EngineError extends Error {
   constructor(message: string) {
@@ -133,12 +133,14 @@ function setRoles(s: GameState, a: OF<"setRoles">, events: GameEvent[]) {
   if (a.playerId !== s.hostId) fail("Only the host can change the roles");
 
   const config = a.config;
-  if (config && (!Number.isInteger(config.werewolves) || config.werewolves < 1 || config.werewolves > MAX_PLAYERS)) {
-    fail("Invalid number of werewolves");
+  if (config) {
+    for (const role of ROLES) {
+      const count = config[role];
+      if (!Number.isInteger(count) || count < 0 || count > MAX_PLAYERS) {
+        fail(`Invalid number of ${role}s`);
+      }
+    }
   }
-  // Whether the settings fit is checked when the game starts, because players can still join.
-  s.roleConfig = config;
-  events.push({ type: "roles_updated", to: "all", config });
 }
 
 function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
@@ -146,11 +148,11 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
   if (a.playerId !== s.hostId) fail("Only the host can start the game");
   if (s.players.length < MIN_PLAYERS) fail(`Need at least ${MIN_PLAYERS} players to start`);
 
-  const config = s.roleConfig ?? null;
-  const problem = configProblem(s.players.length, config ?? defaultConfig(s.players.length));
+  const config = s.roleConfig ?? defaultConfig(s.players.length);
+  const problem = configProblem(s.players.length, config);
   if (problem) fail(`Role settings do not fit ${s.players.length} players: ${problem}`);
 
-  const roles = shuffle(buildRoles(s.players.length, config), rng);
+  const roles = shuffle(buildRoles(config), rng);
   s.players.forEach((p, i) => {
     p.role = roles[i];
   });
@@ -199,11 +201,11 @@ function wolfVote(s: GameState, a: OF<"wolfVote">, events: GameEvent[], rng: Rng
 
 function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng: Rng) {
   nightActor(s, a.playerId, "seer");
-  if (s.nightState.seerTarget !== null) fail("You already inspected someone tonight");
+  if (s.nightState.seerTargets[a.playerId]) fail("You already inspected someone tonight");
   const target = requireTarget(s, a.targetId);
   if (target.id === a.playerId) fail("You cannot inspect yourself");
 
-  s.nightState.seerTarget = target.id;
+  s.nightState.seerTargets[a.playerId] = target.id;
   events.push({
     type: "seer_result",
     to: a.playerId,
@@ -217,7 +219,7 @@ function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng
 function resolveNightIfReady(s: GameState, events: GameEvent[], rng: Rng) {
   const wolves = alive(s, "werewolf");
   if (!wolves.every((w) => s.nightState.wolfVotes[w.id])) return;
-  if (alive(s, "seer").length > 0 && s.nightState.seerTarget === null) return;
+  if (!alive(s, "seer").every((seer) => s.nightState.seerTargets[seer.id])) return;
 
   const counts = tally(s.nightState.wolfVotes);
   const top = topTargets(counts);
@@ -247,7 +249,7 @@ function afterDeath(
   if (dead?.role === "hunter") {
     // No win check yet: the hunter's shot can still change the outcome.
     s.phase = "hunterShot";
-    s.hunterShot = { hunterId: dead.id, next };
+    s.hunterShot = { hunterIds: [dead.id], next };
     events.push({ type: "hunter_died", to: "all", hunterId: dead.id });
     return;
   }
@@ -261,18 +263,26 @@ function proceed(s: GameState, events: GameEvent[], next: "day" | "night") {
   else beginNight(s, events);
 }
 
-function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[]) {
-  if (s.phase !== "hunterShot" || !s.hunterShot) fail("No hunter is waiting to shoot");
-  if (a.playerId !== s.hunterShot.hunterId) fail("Only the dead hunter can shoot");
-  const target = requireTarget(s, a.targetId);
+ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[]) {
+     const pending = s.hunterShot;
+     if (s.phase !== "hunterShot" || !pending) fail("No hunter is waiting to shoot");
+     if (a.playerId !== pending.hunterIds[0]) fail("Only the dead hunter can shoot");
+     const target = requireTarget(s, a.targetId);
 
-  const { hunterId, next } = s.hunterShot;
-  s.hunterShot = null;
-  kill(s, target.id);
-  events.push({ type: "hunter_shot", to: "all", hunterId, targetId: target.id });
+     kill(s, target.id);
+     events.push({ type: "hunter_shot", to: "all", hunterId: a.playerId, targetId: target.id });
 
-  proceed(s, events, next);
-}
+     pending.hunterIds.shift();
+     if (target.role === "hunter") {
+       // The shot killed another hunter, who now gets a shot too.
+       pending.hunterIds.push(target.id);
+       events.push({ type: "hunter_died", to: "all", hunterId: target.id });
+     }
+     if (pending.hunterIds.length > 0) return; // the next dead hunter shoots
+
+     s.hunterShot = null;
+     proceed(s, events, pending.next);
+   }
 
 // ---------------------------------------------------------------------------
 // Day and vote
@@ -347,7 +357,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
   if (me?.alive) {
     if (s.phase === "night") {
       if (me.role === "werewolf") hasActed = !!s.nightState.wolfVotes[me.id];
-      if (me.role === "seer") hasActed = s.nightState.seerTarget !== null;
+      if (me.role === "seer") hasActed = !!s.nightState.seerTargets[me.id];
     } else if (s.phase === "vote") {
       hasActed = !!s.votes[me.id];
     }
@@ -368,7 +378,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
     })),
     hasActed,
     roleConfig: s.roleConfig ?? null,
-    hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterId } : null,
+    hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterIds[0] } : null,
   };
 }
 
@@ -377,7 +387,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
 // ---------------------------------------------------------------------------
 
 function emptyNight(): NightState {
-  return { wolfVotes: {}, seerTarget: null };
+  return { wolfVotes: {}, seerTargets: {} };
 }
 
 function cleanName(raw: string): string {

@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { ROLES } from "@/game/roles";
+import type { Role } from "@/game/types";
 
 export const nameSchema = z
   .string()
@@ -16,11 +18,12 @@ export const createRoomSchema = z.object({ name: nameSchema });
 
 export const joinRoomSchema = z.object({ name: nameSchema });
 
-const roleConfigSchema = z.object({
-  werewolves: z.number().int().min(1, "At least 1 werewolf").max(9, "At most 9 werewolves"),
-  seer: z.boolean(),
-  hunter: z.boolean(),
-});
+const roleCount = z.number().int().min(0, "Counts cannot be negative").max(20, "Too many of one role");
+
+// One number per role, built from the role list so a new role is picked up automatically.
+const roleConfigSchema = z.object(
+  Object.fromEntries(ROLES.map((role) => [role, roleCount])) as Record<Role, typeof roleCount>,
+);
 
 const targetId = z.string().min(1, "Target is required").max(40, "Invalid target");
 

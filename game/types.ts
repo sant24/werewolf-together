@@ -1,7 +1,8 @@
 export type Role = "villager" | "werewolf" | "seer" | "hunter";
 export type Phase = "lobby" | "night" | "day" | "vote" | "hunterShot" | "ended";
 export type Team = "villagers" | "werewolves";
- 
+export type Category = "evil" | "neutralKiller" | "neutral"  | "good"; 
+
 export interface Player {
   id: string;
   name: string;
@@ -11,19 +12,15 @@ export interface Player {
  
 export interface NightState {
   wolfVotes: Record<string, string>; // werewolf id -> target id
-  seerTarget: string | null;
+  seerTargets: Record<string, string>; // seer id -> target id
 }
  
 /** How the host wants the roles split. null in GameState means "automatic". Villagers fill the rest. */
-export interface RoleConfig {
-  werewolves: number;
-  seer: boolean;
-  hunter: boolean;
-}
+export type RoleConfig = Record<Role, number>;
  
 /** Set while the game is paused waiting for a dead hunter to take their shot. */
 export interface HunterShotState {
-  hunterId: string;
+  hunterIds: string[];
   /** Where the game continues once the shot is taken. */
   next: "day" | "night";
 }
