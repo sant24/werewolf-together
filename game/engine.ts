@@ -7,7 +7,16 @@ import type {
   PlayerView,
   Role,
 } from "./types";
-import { NIGHT_ORDER, ROLES, buildRoles, configProblem, defaultConfig } from "./roles";
+import {
+  NIGHT_ORDER,
+  ROLES,
+  ROLE_INFO,
+  buildRoles,
+  categoryOf,
+  configProblem,
+  defaultConfig,
+} from "./roles";
+import { findWinner } from "./win-conditions";
 
 export class EngineError extends Error {
   constructor(message: string) {
@@ -47,6 +56,7 @@ export function createGame(code: string, hostId: string, hostName: string): Game
     hunterShot: null,
     roleConfig: null,
     winner: null,
+    winners: [],
   };
 }
 
@@ -139,6 +149,7 @@ function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]
   s.phase = "lobby";
   s.round = 0;
   s.winner = null;
+  s.winners = [];
   s.votes = {};
   s.hunterShot = null;
   s.nightState = emptyNight();
@@ -236,17 +247,15 @@ function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng
     type: "seer_result",
     to: a.playerId,
     targetId: target.id,
-    isWerewolf: target.role === "werewolf",
+    role: target.role as Role,
   });
   advanceNight(s, events, rng);
 }
 
 /** True when every living player of this role has finished their night action. */
 function roleDone(s: GameState, role: Role): boolean {
-  const actors = alive(s, role);
-  if (role === "werewolf") return actors.every((p) => s.nightState.wolfVotes[p.id]);
-  if (role === "seer") return actors.every((p) => s.nightState.seerTargets[p.id]);
-  return true; // roles without a night action never hold up the night
+  const night = ROLE_INFO[role].night;
+  return night ? night.isDone(s, alive(s, role)) : true; // roles without a night ability never hold up the night
 }
 
 /**
@@ -297,7 +306,7 @@ function afterDeath(
   rng: Rng,
 ) {
   const dead = deadId ? s.players.find((p) => p.id === deadId) : undefined;
-  if (dead?.role === "hunter") {
+  if (dead?.role && ROLE_INFO[dead.role].shootsOnDeath) {
     // No win check yet: the hunter's shot can still change the outcome.
     s.phase = "hunterShot";
     s.hunterShot = { hunterIds: [dead.id], next };
@@ -324,7 +333,7 @@ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], r
   events.push({ type: "hunter_shot", to: "all", hunterId: a.playerId, targetId: target.id });
 
   pending.hunterIds.shift();
-  if (target.role === "hunter") {
+  if (target.role && ROLE_INFO[target.role].shootsOnDeath) {
     // The shot killed another hunter, who now gets a shot too.
     pending.hunterIds.push(target.id);
     events.push({ type: "hunter_died", to: "all", hunterId: target.id });
@@ -376,18 +385,18 @@ function vote(s: GameState, a: OF<"vote">, events: GameEvent[], rng: Rng) {
 // Win condition
 // ---------------------------------------------------------------------------
 
+/** Ends the game if someone has won (the rules are in win-conditions.ts). */
 function checkWin(s: GameState, events: GameEvent[]): boolean {
-  const wolves = alive(s, "werewolf").length;
-  const others = s.players.filter((p) => p.alive && p.role !== "werewolf").length;
-
-  const winner = wolves === 0 ? "villagers" : wolves >= others ? "werewolves" : null;
+  const winner = findWinner(s);
   if (!winner) return false;
 
   s.phase = "ended";
   s.winner = winner;
+  s.winners = s.players.filter((p) => p.role && categoryOf(p.role) === winner).map((p) => p.id);
+
   const roles: Record<string, Role> = {};
   for (const p of s.players) roles[p.id] = p.role as Role;
-  events.push({ type: "game_ended", to: "all", winner, roles });
+  events.push({ type: "game_ended", to: "all", winner, winners: s.winners, roles });
   return true;
 }
 
@@ -407,8 +416,8 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
   let hasActed = false;
   if (me?.alive) {
     if (s.phase === "night") {
-      if (me.role === "werewolf") hasActed = !!s.nightState.wolfVotes[me.id];
-      if (me.role === "seer") hasActed = !!s.nightState.seerTargets[me.id];
+      const night = me.role ? ROLE_INFO[me.role].night : undefined;
+      if (night) hasActed = night.hasActed(s, me);
     } else if (s.phase === "vote") {
       hasActed = !!s.votes[me.id];
     }
@@ -423,6 +432,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
     phase: s.phase,
     round: s.round,
     winner: s.winner,
+    winners: s.winners ?? [],
     me: me ? { id: me.id, role: me.role, alive: me.alive } : null,
     players: s.players.map((p) => ({
       id: p.id,

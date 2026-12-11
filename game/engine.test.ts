@@ -238,7 +238,7 @@ describe("night", () => {
     expect(res.state.players.find((p) => p.id === victim)!.alive).toBe(false);
 
     const seerEvent = res.events.find((e) => e.type === "seer_result");
-    expect(seerEvent).toMatchObject({ to: seer, targetId: wolf, isWerewolf: true });
+    expect(seerEvent).toMatchObject({ to: seer, targetId: wolf, role: "werewolf" });
   });
 
   it("does not wait for the hunter to act", () => {
@@ -339,6 +339,7 @@ describe("returning to the lobby", () => {
     expect(res.state.players).toHaveLength(4);
     expect(res.state.players.every((p) => p.alive && p.role === null)).toBe(true);
     expect(res.state.roleConfig).toEqual(config);
+    expect(res.state.winners).toEqual([]);
     expect(res.events.find((e) => e.type === "returned_to_lobby")).toBeDefined();
 
     // ...and a new game can start straight away.
@@ -384,7 +385,7 @@ describe("hunter", () => {
 
     const shot = step(res.state, { type: "hunterAction", playerId: hunter, targetId: wolf });
     expect(shot.state.phase).toBe("ended");
-    expect(shot.state.winner).toBe("villagers");
+    expect(shot.state.winner).toBe("good");
   });
 
   it("voted out: the hunter shoots, then the next night begins", () => {
@@ -415,7 +416,7 @@ describe("hunter", () => {
     s = everyoneVotes(s, hunter, wolf);
 
     const res = step(s, { type: "hunterAction", playerId: hunter, targetId: idOf(s, "seer") });
-    expect(res.state.winner).toBe("werewolves"); // wolf vs one villager
+    expect(res.state.winner).toBe("evil"); // wolf vs one villager
   });
 
   it("rejects shots from the wrong player, the wrong phase, or at dead targets", () => {
@@ -431,6 +432,57 @@ describe("hunter", () => {
     expect(() => step(paused, { type: "hunterAction", playerId: seer, targetId: villager })).toThrow(/dead hunter/);
     expect(() => step(paused, { type: "hunterAction", playerId: hunter, targetId: hunter })).toThrow(/dead/);
     expect(() => step(paused, { type: "startVote", playerId: "p0" })).toThrow(/discussion/);
+  });
+});
+
+describe("seer results", () => {
+  it("shows the exact role of whoever was inspected", () => {
+    for (const role of ["werewolf", "hunter", "villager"] as const) {
+      let s = startedGame(5);
+      const wolf = idOf(s, "werewolf");
+      const seer = idOf(s, "seer");
+      s = step(s, { type: "wolfVote", playerId: wolf, targetId: idOf(s, "villager") }).state;
+
+      const target = idOf(s, role);
+      const res = step(s, { type: "seerAction", playerId: seer, targetId: target });
+      expect(res.events.find((e) => e.type === "seer_result")).toMatchObject({ to: seer, targetId: target, role });
+    }
+  });
+});
+
+describe("winners", () => {
+  it("good wins, and every good player (dead or alive) is listed as a winner", () => {
+    const start = startedGame(4);
+    const goodIds = start.players.filter((p) => p.role !== "werewolf").map((p) => p.id);
+    const { s: afterNight, wolf, seer } = finishNightOne(start);
+    let s = openVote(afterNight);
+    const villager = idOf(s, "villager");
+    s = step(s, { type: "vote", playerId: wolf, targetId: villager }).state;
+    s = step(s, { type: "vote", playerId: seer, targetId: wolf }).state;
+    const res = step(s, { type: "vote", playerId: villager, targetId: wolf });
+
+    expect(res.state.winner).toBe("good");
+    expect([...res.state.winners].sort()).toEqual([...goodIds].sort());
+    expect(viewFor(res.state, villager).winners).toEqual(res.state.winners);
+    expect(res.events.find((e) => e.type === "game_ended")).toMatchObject({ winner: "good" });
+  });
+
+  it("evil wins and only the evil players are listed", () => {
+    const { s: afterNight, wolf, seer } = finishNightOne(startedGame(4));
+    let s = openVote(afterNight);
+    const villager = idOf(s, "villager");
+    s = step(s, { type: "vote", playerId: wolf, targetId: villager }).state;
+    s = step(s, { type: "vote", playerId: seer, targetId: villager }).state;
+    const res = step(s, { type: "vote", playerId: villager, targetId: seer });
+
+    expect(res.state.winner).toBe("evil");
+    expect(res.state.winners).toEqual([wolf]);
+  });
+
+  it("nobody has won while the game is still running", () => {
+    const s = startedGame(4);
+    expect(s.winner).toBeNull();
+    expect(viewFor(s, "p0").winners).toEqual([]);
   });
 });
 
@@ -459,7 +511,7 @@ describe("day vote", () => {
     const res = step(s, { type: "vote", playerId: villager, targetId: wolf });
 
     expect(res.state.phase).toBe("ended");
-    expect(res.state.winner).toBe("villagers");
+    expect(res.state.winner).toBe("good");
     expect(res.events.find((e) => e.type === "game_ended")).toBeDefined();
   });
 
@@ -472,7 +524,7 @@ describe("day vote", () => {
     s = step(s, { type: "vote", playerId: seer, targetId: villager }).state;
     const res = step(s, { type: "vote", playerId: villager, targetId: seer });
 
-    expect(res.state.winner).toBe("werewolves");
+    expect(res.state.winner).toBe("evil");
   });
 });
 

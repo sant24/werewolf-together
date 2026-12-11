@@ -1,30 +1,44 @@
 export type Role = "villager" | "werewolf" | "seer" | "hunter";
 export type Phase = "lobby" | "night" | "day" | "vote" | "hunterShot" | "ended";
-export type Team = "villagers" | "werewolves";
+export type Team = "good" | "evil";
+
+
+export interface NightAbility {
+  isDone(s: GameState, actors: Player[]): boolean;
+  hasActed(s: GameState, player: Player): boolean;
+}
+
+/** Everything the game needs to know about one role. Each role lives in its own file in roles/. */
+export interface RoleDefinition {
+  id: Role;
+  label: string;
+  category: Category;
+  defaultCount?: (playerCount: number) => number;
+  fillsRemainder?: boolean;
+  night?: NightAbility;
+  shootsOnDeath?: boolean;
+}
 
 export interface Player {
   id: string;
   name: string;
-  role: Role | null; // null while the game is in the lobby
+  role: Role | null;
   alive: boolean;
 }
 
 export interface NightState {
-  /** Which entry of NIGHT_ORDER (game/roles.ts) is acting right now. */
   step: number;
-  wolfVotes: Record<string, string>; // werewolf id -> target id
-  seerTargets: Record<string, string>; // seer id -> the player they inspected
+  wolfVotes: Record<string, string>; 
+  seerTargets: Record<string, string>;
 }
 
-/** The four groups roles are sorted into in the lobby. */
+
 export type Category = "evil" | "neutralKiller" | "neutral" | "good";
 
-/** How many of each role the host wants. null in GameState means "automatic". */
+
 export type RoleConfig = Record<Role, number>;
 
-/** Set while the game is paused waiting for a dead hunter to take their shot. */
 export interface HunterShotState {
-  /** Dead hunters who still owe a shot; the first one shoots now. */
   hunterIds: string[];
   /** Where the game continues once every shot has been taken. */
   next: "day" | "night";
@@ -42,6 +56,7 @@ export interface GameState {
   hunterShot: HunterShotState | null;
   roleConfig: RoleConfig | null; // null = automatic
   winner: Team | null; // null until the game has ended
+  winners: string[]; // ids of every player on the winning side, set when the game ends
 }
 
 export type Action =
@@ -69,7 +84,7 @@ export type GameEvent =
   | { type: "night_started"; to: "all"; round: number }
   | { type: "night_turn"; to: string } // private: your role's turn to act has begun
   | { type: "returned_to_lobby"; to: "all" }
-  | { type: "seer_result"; to: string; targetId: string; isWerewolf: boolean }
+  | { type: "seer_result"; to: string; targetId: string; role: Role } // the seer sees the exact role
   | { type: "night_result"; to: "all"; killedId: string | null }
   | { type: "hunter_died"; to: "all"; hunterId: string }
   | { type: "hunter_shot"; to: "all"; hunterId: string; targetId: string }
@@ -80,7 +95,7 @@ export type GameEvent =
       eliminatedId: string | null;
       tally: Record<string, number>;
     }
-  | { type: "game_ended"; to: "all"; winner: Team; roles: Record<string, Role> };
+  | { type: "game_ended"; to: "all"; winner: Team; winners: string[]; roles: Record<string, Role> };
 
 /** What one specific player is allowed to know. This is what API routes return to clients. */
 export interface PlayerView {
@@ -89,6 +104,8 @@ export interface PlayerView {
   phase: Phase;
   round: number;
   winner: Team | null;
+  /** Ids of the winning side's players once the game has ended. */
+  winners: string[];
   me: { id: string; role: Role | null; alive: boolean } | null;
   players: { id: string; name: string; alive: boolean; role: Role | null }[];
   /** True if I already submitted my action/vote for the current phase. */
