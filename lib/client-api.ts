@@ -1,4 +1,6 @@
-import type { PlayerView, RoleConfig } from "@/game/types";
+// FILE: lib/client-api.ts
+// Browser-side helpers: remembers who you are in each room and talks to the API routes.
+import type { GameSettings, PlayerView, RoleConfig } from "@/game/types";
 
 export interface Session {
   playerId: string;
@@ -15,6 +17,7 @@ export interface JoinResult {
 /** Everything a player may send to /api/rooms/[code]/action. */
 export type ClientAction =
   | { type: "setRoles"; config: RoleConfig | null }
+  | { type: "setSettings"; settings: GameSettings }
   | { type: "start" }
   | { type: "returnToLobby" }
   | { type: "leave" }

@@ -5,6 +5,7 @@ export const hunter: RoleDefinition = {
   id: "hunter",
   label: "Hunter",
   category: "good",
+  description: "When you die, you shoot one other player.",
   defaultCount: (playerCount) => (playerCount >= 5 ? 1 : 0),
   shootsOnDeath: true,
 };

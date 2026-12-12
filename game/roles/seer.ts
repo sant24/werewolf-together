@@ -5,6 +5,7 @@ export const seer: RoleDefinition = {
   id: "seer",
   label: "Seer",
   category: "good",
+  description: "Each night, learn one player's exact role.",
   defaultCount: () => 1,
   night: {
     isDone: (s, actors) => actors.every((p) => !!s.nightState.seerTargets[p.id]),

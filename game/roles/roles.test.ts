@@ -28,6 +28,14 @@ describe("role registry", () => {
     expect(fillers).toEqual(["villager"]);
   });
 
+  it("gives every role a description for the player", () => {
+    for (const role of ROLES) expect(ROLE_INFO[role].description.length).toBeGreaterThan(10);
+  });
+
+  it("files the neutral roles under Neutral", () => {
+    expect(rolesIn("neutral").sort()).toEqual(["hitman", "jester", "survivor"]);
+  });
+
   it("only puts roles with a night ability in the night order", () => {
     for (const role of NIGHT_ORDER) expect(ROLE_INFO[role].night).toBeDefined();
     for (const role of ROLES) {
@@ -46,8 +54,9 @@ describe("automatic role split", () => {
     }
   });
 
-  it("matches the usual split", () => {
-    expect(defaultConfig(4)).toEqual({ werewolf: 1, seer: 1, hunter: 0, villager: 2 });
-    expect(defaultConfig(8)).toEqual({ werewolf: 2, seer: 1, hunter: 1, villager: 4 });
+  it("matches the usual split, with no neutral roles", () => {
+    const none = { jester: 0, hitman: 0, survivor: 0 };
+    expect(defaultConfig(4)).toEqual({ werewolf: 1, seer: 1, hunter: 0, villager: 2, ...none });
+    expect(defaultConfig(8)).toEqual({ werewolf: 2, seer: 1, hunter: 1, villager: 4, ...none });
   });
 });

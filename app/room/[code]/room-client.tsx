@@ -1,10 +1,11 @@
+// FILE: app/room/[code]/room-client.tsx
 "use client";
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@ably/pubsub-device";
-import type { GameEvent, PlayerView, Role, RoleConfig } from "@/game/types";
+import type { GameEvent, GameSettings, PlayerView, Role, RoleConfig, Team } from "@/game/types";
 import {
   CATEGORIES,
   NIGHT_ORDER,
@@ -33,6 +34,12 @@ const ROLE_LABEL = Object.fromEntries(ROLES.map((role) => [role, ROLE_INFO[role]
 const MIN_PLAYERS = 4; // keep in sync with game/engine.ts
 const MAX_PER_ROLE = 20; // keep in sync with MAX_PLAYERS in game/engine.ts
 
+function winnerText(winner: Team | null): string {
+  if (winner === "good") return "The good team wins!";
+  if (winner === "evil") return "The evil team wins!";
+  return "A neutral player wins!";
+}
+
 function describeEvent(event: GameEvent, nameOf: (id: string) => string): string | null {
   switch (event.type) {
     case "player_joined":
@@ -40,7 +47,14 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
     case "player_left":
       return `${nameOf(event.playerId)} left the room`;
     case "roles_updated":
+    case "settings_updated":
       return null; // the lobby panel already shows the settings
+    case "hitman_target":
+      return `Your target is ${nameOf(event.targetId)}`;
+    case "role_changed":
+      return `Your role changed: you are now a ${ROLE_LABEL[event.role]}`;
+    case "goal_completed":
+      return `You completed your goal as the ${ROLE_LABEL[event.role]}: you win!`;
     case "game_started":
       return "The game has started";
     case "night_started":
@@ -48,7 +62,7 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
     case "night_result":
       return event.killedId ? `${nameOf(event.killedId)} was killed in the night` : "Nobody died last night";
     case "seer_result":
-      return `You inspected ${nameOf(event.targetId)}: ${event.isWerewolf ? "a werewolf!" : "not a werewolf"}`;
+      return `You inspected ${nameOf(event.targetId)}: ${ROLE_LABEL[event.role]}`;
     case "hunter_died":
       return `${nameOf(event.hunterId)} was the hunter and takes one last shot`;
     case "hunter_shot":
@@ -60,7 +74,7 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
         ? `${nameOf(event.eliminatedId)} was voted out`
         : "The vote was tied, so nobody is eliminated";
     case "game_ended":
-      return `${event.winner === "villagers" ? "The villagers" : "The werewolves"} win!`;
+      return winnerText(event.winner);
     case "night_turn":
       return null; // only used to refresh the acting player's screen
     case "returned_to_lobby":
@@ -78,7 +92,7 @@ export default function RoomClient({ code }: { code: string }) {
   const [live, setLive] = useState(false);
   const [liveNote, setLiveNote] = useState<string | null>(null); // why realtime is offline, if known
   const [log, setLog] = useState<string[]>([]);
-  const [inspected, setInspected] = useState<Record<string, boolean>>({}); // seer results: player id -> is werewolf
+  const [inspected, setInspected] = useState<Record<string, Role>>({}); // seer results: player id -> their exact role
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const playersRef = useRef<Player[]>([]);
@@ -115,7 +129,7 @@ export default function RoomClient({ code }: { code: string }) {
       if (!event) return;
       if (event.type === "game_started") setInspected({}); // a new game: forget the last game's inspections
       if (event.type === "seer_result") {
-        setInspected((prev) => ({ ...prev, [event.targetId]: event.isWerewolf }));
+        setInspected((prev) => ({ ...prev, [event.targetId]: event.role }));
       }
       const line = describeEvent(event, nameOf);
       if (line) setLog((prev) => [...prev.slice(-29), line]);
@@ -282,6 +296,12 @@ export default function RoomClient({ code }: { code: string }) {
             busy={busy}
             onChange={(config) => act({ type: "setRoles", config })}
           />
+          <GameSettingsPanel
+            settings={view!.settings}
+            isHost={isHost}
+            busy={busy}
+            onChange={(settings) => act({ type: "setSettings", settings })}
+          />
           {isHost ? (
             <button
               className={primaryButton}
@@ -308,7 +328,7 @@ export default function RoomClient({ code }: { code: string }) {
       return (
         <div className="space-y-3 text-center">
           <p className="text-2xl font-bold">
-            {view!.winner === "villagers" ? "The villagers win!" : "The werewolves win!"}
+            {winnerText(view!.winner)}
           </p>
           {isHost ? (
             <button className={primaryButton} disabled={busy} onClick={() => act({ type: "returnToLobby" })}>
@@ -441,10 +461,19 @@ export default function RoomClient({ code }: { code: string }) {
             {view.phase === "lobby" ? "Lobby" : view.phase === "ended" ? "Game over" : `Round ${view.round} · ${view.phase}`}
           </p>
           {me.role && (
-            <p className="mt-1 text-lg">
-              Your role: <strong>{ROLE_LABEL[me.role]}</strong>
-              {!me.alive && " (dead)"}
-            </p>
+            <div className="mt-1 space-y-1">
+              <p className="text-lg">
+                Your role: <strong>{ROLE_LABEL[me.role]}</strong>
+                {!me.alive && " (dead)"}
+              </p>
+              <p className="text-sm text-neutral-400">{ROLE_INFO[me.role].description}</p>
+              {me.role === "hitman" && view.myTargetId && (
+                <p className="text-sm">
+                  Your target: <strong>{nameOf(view.myTargetId)}</strong>
+                </p>
+              )}
+              {view.myGoalDone && <p className="text-sm text-green-400">You have completed your goal.</p>}
+            </div>
           )}
           <div className="mt-3">{panel()}</div>
           {error && <p className="mt-3 text-sm text-red-400">{error}</p>}
@@ -460,7 +489,10 @@ export default function RoomClient({ code }: { code: string }) {
                   {p.id === me.id && " (you)"}
                   {p.id === view.hostId && " · host"}
                 </span>
-                <span className="text-xs text-neutral-400">{p.role ? ROLE_LABEL[p.role] : ""}</span>
+                <span className="text-xs text-neutral-400">
+                  {view.winners.includes(p.id) ? "Winner · " : ""}
+                  {p.role ? ROLE_LABEL[p.role] : ""}
+                </span>
               </li>
             ))}
           </ul>
@@ -470,9 +502,9 @@ export default function RoomClient({ code }: { code: string }) {
           <section>
             <h2 className="mb-2 text-sm font-semibold text-neutral-400">Your inspections</h2>
             <ul className="space-y-1 text-sm">
-              {seerNotes.map(([id, isWolf]) => (
+              {seerNotes.map(([id, role]) => (
                 <li key={id}>
-                  {nameOf(id)}: {isWolf ? "werewolf" : "not a werewolf"}
+                  {nameOf(id)}: {ROLE_LABEL[role]}
                 </li>
               ))}
             </ul>
@@ -605,6 +637,39 @@ function RoleSettings({
         </button>
       )}
     </div>
+  );
+}
+
+function GameSettingsPanel({
+  settings,
+  isHost,
+  busy,
+  onChange,
+}: {
+  settings: GameSettings;
+  isHost: boolean;
+  busy: boolean;
+  onChange: (settings: GameSettings) => void;
+}) {
+  if (!isHost) {
+    return (
+      <p className="text-sm text-neutral-300">
+        <span className="text-neutral-500">Game ends when a neutral role wins: </span>
+        {settings.endGameOnNeutralWin ? "yes" : "no"}
+      </p>
+    );
+  }
+  return (
+    <label className="flex items-center justify-between rounded-lg border border-neutral-800 p-3 text-sm">
+      <span>End the game when a Jester or Hitman wins</span>
+      <input
+        type="checkbox"
+        className="h-5 w-5"
+        checked={settings.endGameOnNeutralWin}
+        disabled={busy}
+        onChange={(e) => onChange({ ...settings, endGameOnNeutralWin: e.target.checked })}
+      />
+    </label>
   );
 }
 

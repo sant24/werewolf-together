@@ -5,6 +5,9 @@ import { NIGHT_ORDER, configProblem, defaultConfig } from "./roles";
 
 const rng = () => 0; // deterministic
 
+/** Zero of every role; spread it and set the counts you want. */
+const NO_ROLES: RoleConfig = { werewolf: 0, seer: 0, hunter: 0, villager: 0, jester: 0, hitman: 0, survivor: 0 };
+
 function step(state: GameState, action: Action) {
   return transition(state, action, rng);
 }
@@ -114,7 +117,7 @@ describe("role assignment", () => {
 
 describe("role settings", () => {
   const count = (s: GameState, r: Role) => s.players.filter((p) => p.role === r).length;
-  const full = (c: Partial<RoleConfig>): RoleConfig => ({ werewolf: 0, seer: 0, hunter: 0, villager: 0, ...c });
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ ...NO_ROLES, ...c });
 
   /** A lobby with n players where the host has set `config`, ready for a start attempt. */
   function lobbyWith(n: number, config: RoleConfig | null): GameState {
@@ -177,7 +180,7 @@ describe("role settings", () => {
   });
 
   it("checks settings with configProblem and defaultConfig", () => {
-    expect(defaultConfig(8)).toEqual({ werewolf: 2, seer: 1, hunter: 1, villager: 4 });
+    expect(defaultConfig(8)).toEqual({ ...NO_ROLES, werewolf: 2, seer: 1, hunter: 1, villager: 4 });
     expect(configProblem(8, defaultConfig(8))).toBeNull();
     expect(configProblem(8, full({ werewolf: 1, villager: 6 }))).toMatch(/add up to 7/);
     expect(configProblem(4, full({ villager: 4 }))).toMatch(/at least 1 evil/);
@@ -185,7 +188,7 @@ describe("role settings", () => {
 });
 
 describe("several copies of a role", () => {
-  const full = (c: Partial<RoleConfig>): RoleConfig => ({ werewolf: 0, seer: 0, hunter: 0, villager: 0, ...c });
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ ...NO_ROLES, ...c });
 
   it("the night waits for every living seer", () => {
     let s = startedWith(6, full({ werewolf: 1, seer: 2, villager: 3 }));
@@ -316,7 +319,7 @@ describe("night order", () => {
 });
 
 describe("returning to the lobby", () => {
-  const config: RoleConfig = { werewolf: 1, seer: 1, hunter: 0, villager: 2 };
+  const config: RoleConfig = { ...NO_ROLES, werewolf: 1, seer: 1, villager: 2 };
 
   /** Plays a 4-player game to the end: the villagers vote out the werewolf. */
   function finishedGame(): GameState {
@@ -485,6 +488,195 @@ describe("winners", () => {
     expect(viewFor(s, "p0").winners).toEqual([]);
   });
 });
+
+describe("neutral roles", () => {
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ ...NO_ROLES, ...c });
+
+  /** Starts a 5-player game: 1 werewolf, 3 villagers and one `neutral` role. The settings are applied first. */
+  function startedNeutral(neutral: "hitman" | "jester" | "survivor", endGameOnNeutralWin = false): GameState {
+    let s = createGame("ABCD", "p0", "Player0");
+    for (let i = 1; i < 5; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
+    s = step(s, { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin } }).state;
+    s = step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, villager: 3, [neutral]: 1 }) }).state;
+    return step(s, { type: "start", playerId: "p0" }).state;
+  }
+
+  /** The werewolf kills `victim` (no seer, so the night ends and the day begins). */
+  const nightKill = (s: GameState, victim: string) =>
+    step(s, { type: "wolfVote", playerId: idOf(s, "werewolf"), targetId: victim }).state;
+
+  /** Everyone alive votes for `target`; `target` votes for the werewolf. */
+  const voteOut = (s: GameState, target: string) => everyoneVotes(openVote(s), target, idOf(s, "werewolf"));
+
+  describe("settings", () => {
+    it("lets only the host change them, only in the lobby, and keeps them between games", () => {
+      let s = createGame("ABCD", "p0", "A");
+      s = step(s, { type: "join", playerId: "p1", name: "B" }).state;
+      expect(viewFor(s, "p1").settings).toEqual({ endGameOnNeutralWin: false });
+      expect(() => step(s, { type: "setSettings", playerId: "p1", settings: { endGameOnNeutralWin: true } })).toThrow(/host/);
+
+      const res = step(s, { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: true } });
+      expect(viewFor(res.state, "p1").settings).toEqual({ endGameOnNeutralWin: true });
+      expect(res.events.find((e) => e.type === "settings_updated")).toBeDefined();
+      expect(() => step(startedGame(4), { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: true } })).toThrow(/lobby/);
+    });
+  });
+
+  describe("hitman", () => {
+    it("gets a target who is good or a non-killer neutral, and only they can see it", () => {
+      const s = startedNeutral("hitman");
+      const hitman = idOf(s, "hitman");
+      const target = viewFor(s, hitman).myTargetId!;
+      const targetPlayer = s.players.find((p) => p.id === target)!;
+      expect(target).not.toBe(hitman);
+      expect(targetPlayer.role).toBe("villager");
+      expect(s.hitmanTargets[hitman]).toBe(target);
+      expect(viewFor(s, idOf(s, "werewolf")).myTargetId).toBeNull();
+    });
+
+    it("tells the hitman their target privately when the game starts", () => {
+      let s = createGame("ABCD", "p0", "A");
+      for (let i = 1; i < 5; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `N${i}` }).state;
+      s = step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, villager: 3, hitman: 1 }) }).state;
+      const started = step(s, { type: "start", playerId: "p0" });
+      const hitman = idOf(started.state, "hitman");
+      expect(started.events.filter((e) => e.type === "hitman_target")).toEqual([
+        { type: "hitman_target", to: hitman, targetId: started.state.hitmanTargets[hitman] },
+      ]);
+    });
+
+    it("wins when the target is voted out, and the game goes on by default", () => {
+      let s = startedNeutral("hitman");
+      const hitman = idOf(s, "hitman");
+      const target = s.hitmanTargets[hitman];
+      s = nightKill(s, s.players.find((p) => p.role === "villager" && p.id !== target)!.id);
+      const res = voteOut(s, target);
+
+      expect(res.neutralWinners).toEqual([hitman]);
+      expect(viewFor(res, hitman).myGoalDone).toBe(true);
+      expect(res.phase).toBe("night"); // the game continues
+    });
+
+    it("ends the game when the host chose endGameOnNeutralWin", () => {
+      let s = startedNeutral("hitman", true);
+      const hitman = idOf(s, "hitman");
+      const target = s.hitmanTargets[hitman];
+      s = nightKill(s, s.players.find((p) => p.role === "villager" && p.id !== target)!.id);
+      const res = everyoneVotes(openVote(s), target, idOf(s, "werewolf"));
+
+      expect(res.phase).toBe("ended");
+      expect(res.winner).toBe("neutral");
+      expect(res.winners).toEqual([hitman]);
+    });
+
+    it("becomes a Survivor when the target dies any other way", () => {
+      let s = startedNeutral("hitman");
+      const hitman = idOf(s, "hitman");
+      const target = s.hitmanTargets[hitman];
+      const res = step(s, { type: "wolfVote", playerId: idOf(s, "werewolf"), targetId: target });
+
+      expect(res.state.players.find((p) => p.id === hitman)!.role).toBe("survivor");
+      expect(viewFor(res.state, hitman).me?.role).toBe("survivor");
+      expect(res.events.find((e) => e.type === "role_changed")).toEqual({ type: "role_changed", to: hitman, role: "survivor" });
+      expect(res.state.neutralWinners).toEqual([]);
+    });
+
+    it("does nothing if the hitman is already dead", () => {
+      let s = startedNeutral("hitman");
+      const hitman = idOf(s, "hitman");
+      const target = s.hitmanTargets[hitman];
+      s = nightKill(s, hitman);
+      const res = everyoneVotes(openVote(s), target, idOf(s, "werewolf"));
+      expect(res.neutralWinners).toEqual([]);
+      expect(res.players.find((p) => p.id === hitman)!.role).toBe("hitman");
+    });
+  });
+
+  describe("jester", () => {
+    it("wins when voted out, and the game goes on by default", () => {
+      let s = startedNeutral("jester");
+      const jester = idOf(s, "jester");
+      s = nightKill(s, idOf(s, "villager"));
+      const res = voteOut(s, jester);
+
+      expect(res.neutralWinners).toEqual([jester]);
+      expect(res.phase).toBe("night");
+    });
+
+    it("ends the game when the host chose endGameOnNeutralWin", () => {
+      let s = startedNeutral("jester", true);
+      const jester = idOf(s, "jester");
+      s = nightKill(s, idOf(s, "villager"));
+      const res = voteOut(s, jester);
+
+      expect(res.phase).toBe("ended");
+      expect(res.winner).toBe("neutral");
+      expect(res.winners).toEqual([jester]);
+    });
+
+    it("does not win by dying at night", () => {
+      const s = startedNeutral("jester");
+      const res = nightKill(s, idOf(s, "jester"));
+      expect(res.neutralWinners).toEqual([]);
+    });
+  });
+
+  describe("survivor", () => {
+    const withSurvivor = () =>
+      startedWith(4, full({ werewolf: 1, seer: 1, villager: 1, survivor: 1 }));
+
+    /** Night 1: the wolf kills `victim`. Then everyone alive votes out the werewolf, so good wins. */
+    function goodWinsAfterKilling(s: GameState, victim: string) {
+      const wolf = idOf(s, "werewolf");
+      const seer = idOf(s, "seer");
+      s = step(s, { type: "wolfVote", playerId: wolf, targetId: victim }).state;
+      s = step(s, { type: "seerAction", playerId: seer, targetId: wolf }).state;
+      return everyoneVotes(openVote(s), wolf, seer); // the werewolf votes for the seer instead
+    }
+
+    it("wins alongside the winners when still alive", () => {
+      const s = withSurvivor();
+      const survivor = idOf(s, "survivor");
+      const res = goodWinsAfterKilling(s, idOf(s, "villager"));
+
+      expect(res.winner).toBe("good");
+      expect(res.winners).toContain(survivor);
+      expect(res.winners).toContain(idOf(s, "seer"));
+      expect(res.winners).not.toContain(idOf(s, "werewolf"));
+    });
+
+    it("does not win if dead when the game ends", () => {
+      const s = withSurvivor();
+      const survivor = idOf(s, "survivor");
+      const res = goodWinsAfterKilling(s, survivor);
+
+      expect(res.winner).toBe("good");
+      expect(res.winners).not.toContain(survivor);
+    });
+  });
+
+  it("lists a neutral who already completed their goal among the winners when the game ends later", () => {
+    let s = startedNeutral("jester");
+    const jester = idOf(s, "jester");
+    const wolf = idOf(s, "werewolf");
+    s = nightKill(s, idOf(s, "villager"));
+    s = voteOut(s, jester); // the Jester wins; the game goes on (night 2)
+    expect(s.phase).toBe("night");
+
+    s = nightKill(s, idOf(s, "villager")); // alive: werewolf + one villager -> evil ties and wins
+    expect(s.phase).toBe("ended");
+    expect(s.winner).toBe("evil");
+    expect(s.winners).toContain(jester);
+    expect(s.winners).toContain(wolf);
+  });
+
+  it("needs a possible target before the Hitman can start", () => {
+    expect(configProblem(4, full({ werewolf: 3, hitman: 1 }))).toMatch(/Hitman needs/);
+    expect(configProblem(4, full({ werewolf: 1, villager: 2, hitman: 1 }))).toBeNull();
+    expect(configProblem(4, full({ werewolf: 2, hitman: 2 }))).toBeNull(); // each Hitman can target the other
+  });
+});
+
 
 describe("day vote", () => {
   it("a tie eliminates nobody and starts the next night", () => {

@@ -2,9 +2,13 @@ import type {
   Action,
   GameEvent,
   GameState,
+  DeathCause,
+  GameSettings,
+  HookContext,
   NightState,
   Player,
   PlayerView,
+  Rng,
   Role,
 } from "./types";
 import {
@@ -16,7 +20,7 @@ import {
   configProblem,
   defaultConfig,
 } from "./roles";
-import { findWinner } from "./win-conditions";
+import { findWinner, winnersFor } from "./win-conditions";
 
 export class EngineError extends Error {
   constructor(message: string) {
@@ -25,7 +29,7 @@ export class EngineError extends Error {
   }
 }
 
-export type Rng = () => number;
+export type { Rng } from "./types";
 
 export interface TransitionResult {
   state: GameState;
@@ -55,6 +59,9 @@ export function createGame(code: string, hostId: string, hostName: string): Game
     votes: {},
     hunterShot: null,
     roleConfig: null,
+    settings: { endGameOnNeutralWin: false },
+    hitmanTargets: {},
+    neutralWinners: [],
     winner: null,
     winners: [],
   };
@@ -85,6 +92,9 @@ export function transition(
       break;
     case "setRoles":
       setRoles(next, action, events);
+      break;
+    case "setSettings":
+      setSettings(next, action, events);
       break;
     case "start":
       start(next, action, events, rng);
@@ -150,6 +160,8 @@ function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]
   s.round = 0;
   s.winner = null;
   s.winners = [];
+  s.hitmanTargets = {};
+  s.neutralWinners = [];
   s.votes = {};
   s.hunterShot = null;
   s.nightState = emptyNight();
@@ -158,6 +170,16 @@ function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]
     p.alive = true;
   }
   events.push({ type: "returned_to_lobby", to: "all" });
+}
+
+function setSettings(s: GameState, a: OF<"setSettings">, events: GameEvent[]) {
+  if (s.phase !== "lobby") fail("Settings can only be changed in the lobby");
+  if (a.playerId !== s.hostId) fail("Only the host can change the settings");
+  if (typeof a.settings.endGameOnNeutralWin !== "boolean") fail("Invalid settings");
+
+  const settings: GameSettings = { endGameOnNeutralWin: a.settings.endGameOnNeutralWin };
+  s.settings = settings;
+  events.push({ type: "settings_updated", to: "all", settings });
 }
 
 function setRoles(s: GameState, a: OF<"setRoles">, events: GameEvent[]) {
@@ -202,6 +224,8 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
       teammates: p.role === "werewolf" ? wolfIds.filter((id) => id !== p.id) : [],
     });
   }
+
+  for (const role of ROLES) ROLE_INFO[role].onGameStart?.(makeContext(s, events, rng));
 
   beginNight(s, events, rng);
 }
@@ -284,7 +308,7 @@ function resolveNight(s: GameState, events: GameEvent[], rng: Rng) {
   const top = topTargets(tally(s.nightState.wolfVotes));
   const victimId = top.length > 0 ? top[Math.floor(rng() * top.length)] : null; // split votes: random among tied
 
-  if (victimId) kill(s, victimId);
+  if (victimId) killPlayer(s, victimId, "night", events, rng);
   events.push({ type: "night_result", to: "all", killedId: victimId });
 
   afterDeath(s, events, victimId, "day", rng);
@@ -329,7 +353,7 @@ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], r
   if (a.playerId !== pending.hunterIds[0]) fail("Only the dead hunter can shoot");
   const target = requireTarget(s, a.targetId);
 
-  kill(s, target.id);
+  killPlayer(s, target.id, "hunter", events, rng);
   events.push({ type: "hunter_shot", to: "all", hunterId: a.playerId, targetId: target.id });
 
   pending.hunterIds.shift();
@@ -375,7 +399,7 @@ function vote(s: GameState, a: OF<"vote">, events: GameEvent[], rng: Rng) {
   const top = topTargets(counts);
   const eliminatedId = top.length === 1 ? top[0] : null; // a tie eliminates nobody
 
-  if (eliminatedId) kill(s, eliminatedId);
+  if (eliminatedId) killPlayer(s, eliminatedId, "vote", events, rng);
   events.push({ type: "vote_result", to: "all", eliminatedId, tally: counts });
 
   afterDeath(s, events, eliminatedId, "night", rng);
@@ -392,7 +416,7 @@ function checkWin(s: GameState, events: GameEvent[]): boolean {
 
   s.phase = "ended";
   s.winner = winner;
-  s.winners = s.players.filter((p) => p.role && categoryOf(p.role) === winner).map((p) => p.id);
+  s.winners = winnersFor(s, winner);
 
   const roles: Record<string, Role> = {};
   for (const p of s.players) roles[p.id] = p.role as Role;
@@ -443,6 +467,9 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
     hasActed,
     myNightTurn,
     roleConfig: s.roleConfig ?? null,
+    settings: s.settings ?? { endGameOnNeutralWin: false },
+    myTargetId: (me?.role === "hitman" ? s.hitmanTargets?.[me.id] : undefined) ?? null,
+    myGoalDone: !!me && (s.neutralWinners ?? []).includes(me.id),
     hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterIds[0] } : null,
   };
 }
@@ -480,9 +507,16 @@ function alive(s: GameState, role: Role): Player[] {
   return s.players.filter((p) => p.alive && p.role === role);
 }
 
-function kill(s: GameState, id: string) {
-  const p = s.players.find((x) => x.id === id);
-  if (p) p.alive = false;
+function makeContext(s: GameState, events: GameEvent[], rng: Rng): HookContext {
+  return { s, events, rng, categoryOf };
+}
+
+/** Kills a player, then lets every role react to the death (Jester win, Hitman target, ...). */
+function killPlayer(s: GameState, id: string, cause: DeathCause, events: GameEvent[], rng: Rng) {
+  const victim = s.players.find((x) => x.id === id);
+  if (!victim || !victim.alive) return;
+  victim.alive = false;
+  for (const role of ROLES) ROLE_INFO[role].onPlayerDied?.(makeContext(s, events, rng), victim, cause);
 }
 
 function tally(votes: Record<string, string>): Record<string, number> {

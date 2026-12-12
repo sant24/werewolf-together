@@ -5,5 +5,6 @@ export const villager: RoleDefinition = {
   id: "villager",
   label: "Villager",
   category: "good",
+  description: "No special ability. Work out who the werewolves are and vote them out.",
   fillsRemainder: true,
 };
