@@ -40,6 +40,7 @@ export interface TransitionResult {
 
 export const MIN_PLAYERS = 4;
 export const MAX_PLAYERS = 20;
+export const NIGHT_STEP_TIMEOUT_MS = 30_000;
 const MAX_NAME_LENGTH = 20;
 
 function fail(message: string): never {
@@ -85,6 +86,10 @@ export function normalizeState(raw: GameState): GameState {
       wolfVotes: raw.nightState?.wolfVotes ?? {},
       seerTargets: raw.nightState?.seerTargets ?? {},
       arsonistTargets: raw.nightState?.arsonistTargets ?? {},
+      stepStartedAt:
+        typeof raw.nightState?.stepStartedAt === "number" && Number.isFinite(raw.nightState.stepStartedAt)
+          ? raw.nightState.stepStartedAt
+          : null,
     },
     votes: raw.votes ?? {},
     hunterShot: raw.hunterShot ?? null,
@@ -116,6 +121,7 @@ export function transition(
   state: GameState,
   action: Action,
   rng: Rng = Math.random,
+  now: number = Date.now(),
 ): TransitionResult {
   const next = normalizeState(structuredClone(state));
   const events: GameEvent[] = [];
@@ -134,37 +140,67 @@ export function transition(
       setSettings(next, action, events);
       break;
     case "start":
-      start(next, action, events, rng);
+      start(next, action, events, rng, now);
       break;
     case "wolfVote":
-      wolfVote(next, action, events, rng);
+      wolfVote(next, action, events, rng, now);
       break;
     case "seerAction":
-      seerInspect(next, action, events, rng);
+      seerInspect(next, action, events, rng, now);
       break;
     case "douse":
-      arsonistDouse(next, action, events, rng);
+      arsonistDouse(next, action, events, rng, now);
       break;
     case "ignite":
-      arsonistIgnite(next, action, events, rng);
+      arsonistIgnite(next, action, events, rng, now);
       break;
     case "hunterAction":
-      hunterShoot(next, action, events, rng);
+      hunterShoot(next, action, events, rng, now);
       break;
     case "guess":
-      guess(next, action, events, rng);
+      guess(next, action, events, rng, now);
       break;
     case "startVote":
       startVote(next, action, events);
       break;
     case "vote":
-      vote(next, action, events, rng);
+      vote(next, action, events, rng, now);
       break;
     case "returnToLobby":
       returnToLobby(next, action, events);
       break;
   }
 
+  return { state: next, events };
+}
+
+/**
+ * If the current night step has exceeded NIGHT_STEP_TIMEOUT_MS, treats AFK actors on that step
+ * as having skipped and advances the night without emitting public step events.
+ */
+export function advanceIfTimedOut(
+  state: GameState,
+  now: number = Date.now(),
+  rng: Rng = Math.random,
+): TransitionResult | null {
+  const next = normalizeState(structuredClone(state));
+  if (next.phase !== "night") return null;
+  const startedAt = next.nightState.stepStartedAt;
+  if (startedAt === null || now - startedAt < NIGHT_STEP_TIMEOUT_MS) return null;
+
+  const events: GameEvent[] = [];
+  const role = NIGHT_ORDER[next.nightState.step];
+  if (role === "arsonist") {
+    for (const p of nightActors(next, "arsonist")) {
+      if (!Object.prototype.hasOwnProperty.call(next.nightState.arsonistTargets, p.id)) {
+        next.nightState.arsonistTargets[p.id] = null;
+      }
+    }
+    advanceNight(next, events, rng, false, now);
+  } else {
+    next.nightState.step += 1;
+    advanceNight(next, events, rng, true, now);
+  }
   return { state: next, events };
 }
 
@@ -250,7 +286,7 @@ function setRoles(s: GameState, a: OF<"setRoles">, events: GameEvent[]) {
   events.push({ type: "roles_updated", to: "all", config });
 }
 
-function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
+function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng, now: number) {
   if (s.phase !== "lobby") fail("The game has already started");
   if (a.playerId !== s.hostId) fail("Only the host can start the game");
   if (s.players.length < MIN_PLAYERS) fail(`Need at least ${MIN_PLAYERS} players to start`);
@@ -286,20 +322,20 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
 
   for (const role of ROLES) ROLE_INFO[role].onGameStart?.(makeContext(s, events, rng));
 
-  beginNight(s, events, rng);
+  beginNight(s, events, rng, now);
 }
 
 // ---------------------------------------------------------------------------
 // Night
 // ---------------------------------------------------------------------------
 
-function beginNight(s: GameState, events: GameEvent[], rng: Rng) {
+function beginNight(s: GameState, events: GameEvent[], rng: Rng, now: number) {
   s.phase = "night";
   s.round += 1;
   s.nightState = emptyNight();
   s.votes = {};
   events.push({ type: "night_started", to: "all", round: s.round });
-  advanceNight(s, events, rng, true); // open the first turn (skipping roles nobody plays)
+  advanceNight(s, events, rng, true, now); // open the first turn (skipping roles nobody plays)
 }
 
 function nightActor(s: GameState, playerId: string, role: Role): Player {
@@ -311,16 +347,16 @@ function nightActor(s: GameState, playerId: string, role: Role): Player {
   return actor;
 }
 
-function wolfVote(s: GameState, a: OF<"wolfVote">, events: GameEvent[], rng: Rng) {
+function wolfVote(s: GameState, a: OF<"wolfVote">, events: GameEvent[], rng: Rng, now: number) {
   nightActor(s, a.playerId, "werewolf");
   const target = requireTarget(s, a.targetId);
   if (target.role && isWolfPack(target.role)) fail("Werewolves cannot target each other");
 
   s.nightState.wolfVotes[a.playerId] = target.id; // wolves may change their vote until all have voted
-  advanceNight(s, events, rng);
+  advanceNight(s, events, rng, false, now);
 }
 
-function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng: Rng) {
+function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng: Rng, now: number) {
   nightActor(s, a.playerId, "seer");
   if (s.nightState.seerTargets[a.playerId]) fail("You already inspected someone tonight");
   const target = requireTarget(s, a.targetId);
@@ -333,10 +369,10 @@ function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng
     targetId: target.id,
     role: target.role as Role,
   });
-  advanceNight(s, events, rng);
+  advanceNight(s, events, rng, false, now);
 }
 
-function arsonistDouse(s: GameState, a: OF<"douse">, events: GameEvent[], rng: Rng) {
+function arsonistDouse(s: GameState, a: OF<"douse">, events: GameEvent[], rng: Rng, now: number) {
   nightActor(s, a.playerId, "arsonist");
   if (s.round % 2 === 0) fail("You can only douse on odd nights");
   if (Object.prototype.hasOwnProperty.call(s.nightState.arsonistTargets, a.playerId)) {
@@ -346,7 +382,7 @@ function arsonistDouse(s: GameState, a: OF<"douse">, events: GameEvent[], rng: R
 
   if (a.targetId === null) {
     s.nightState.arsonistTargets[a.playerId] = null;
-    advanceNight(s, events, rng);
+    advanceNight(s, events, rng, false, now);
     return;
   }
 
@@ -357,7 +393,7 @@ function arsonistDouse(s: GameState, a: OF<"douse">, events: GameEvent[], rng: R
   s.nightState.arsonistTargets[a.playerId] = target.id;
   s.doused.push(target.id);
   events.push({ type: "doused", to: a.playerId, targetId: target.id });
-  advanceNight(s, events, rng);
+  advanceNight(s, events, rng, false, now);
 }
 
 /** Living players acting during `role`'s night turn (wolf-pack roles share the werewolf turn). */
@@ -378,24 +414,26 @@ function roleDone(s: GameState, role: Role): boolean {
  * nobody plays are skipped). After the last role, the night resolves. The players whose turn
  * begins get a private "night_turn" event so their screen updates straight away.
  */
-function advanceNight(s: GameState, events: GameEvent[], rng: Rng, announce = false) {
+function advanceNight(s: GameState, events: GameEvent[], rng: Rng, announce = false, now: number = Date.now()) {
   const from = s.nightState.step;
   while (s.nightState.step < NIGHT_ORDER.length && roleDone(s, NIGHT_ORDER[s.nightState.step])) {
     s.nightState.step += 1;
   }
 
   if (s.nightState.step >= NIGHT_ORDER.length) {
-    resolveNight(s, events, rng);
+    s.nightState.stepStartedAt = null;
+    resolveNight(s, events, rng, now);
     return;
   }
   if (announce || s.nightState.step !== from) {
+    s.nightState.stepStartedAt = now;
     for (const player of nightActors(s, NIGHT_ORDER[s.nightState.step])) {
       events.push({ type: "night_turn", to: player.id });
     }
   }
 }
 
-function resolveNight(s: GameState, events: GameEvent[], rng: Rng) {
+function resolveNight(s: GameState, events: GameEvent[], rng: Rng, now: number) {
   const top = topTargets(tally(s.nightState.wolfVotes));
   const victimId = top.length > 0 ? top[Math.floor(rng() * top.length)] : null; // split votes: random among tied
 
@@ -403,7 +441,7 @@ function resolveNight(s: GameState, events: GameEvent[], rng: Rng) {
   if (killed) recordEvilKill(s);
   events.push({ type: "night_result", to: "all", killedId: killed ? victimId : null });
 
-  afterDeaths(s, events, killed && victimId ? [victimId] : [], "day", rng);
+  afterDeaths(s, events, killed && victimId ? [victimId] : [], "day", rng, now);
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +458,7 @@ function afterDeaths(
   deadIds: string[],
   next: "day" | "night",
   rng: Rng,
+  now: number,
 ) {
   const deadSet = new Set(deadIds);
   const hunterIds = s.players
@@ -433,14 +472,14 @@ function afterDeaths(
     for (const hunterId of hunterIds) events.push({ type: "hunter_died", to: "all", hunterId });
     return;
   }
-  proceed(s, events, next, rng);
+  proceed(s, events, next, rng, now);
 }
 
 /** Checks for a winner, otherwise moves on to the day discussion or the next night. */
-function proceed(s: GameState, events: GameEvent[], next: "day" | "night", rng: Rng) {
+function proceed(s: GameState, events: GameEvent[], next: "day" | "night", rng: Rng, now: number) {
   if (checkWin(s, events)) return;
   if (next === "day") beginDay(s);
-  else beginNight(s, events, rng);
+  else beginNight(s, events, rng, now);
 }
 
 /** Enters day discussion and grants Detectives a guess once per even round (Day 2, 4, 6, ...). */
@@ -469,7 +508,7 @@ function recordEvilKill(s: GameState) {
   }
 }
 
-function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], rng: Rng) {
+function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], rng: Rng, now: number) {
   const pending = s.hunterShot;
   if (s.phase !== "hunterShot" || !pending) fail("No hunter is waiting to shoot");
   if (a.playerId !== pending.hunterIds[0]) fail("Only the dead hunter can shoot");
@@ -487,7 +526,7 @@ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], r
   if (pending.hunterIds.length > 0 && s.players.some((p) => p.alive)) return; // the next dead hunter shoots
 
   s.hunterShot = null;
-  proceed(s, events, pending.next, rng);
+  proceed(s, events, pending.next, rng, now);
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +534,7 @@ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], r
 // ---------------------------------------------------------------------------
 
 /** Arsonist ignites during the day, killing all living doused players at once and clearing doused. */
-function arsonistIgnite(s: GameState, a: OF<"ignite">, events: GameEvent[], rng: Rng) {
+function arsonistIgnite(s: GameState, a: OF<"ignite">, events: GameEvent[], rng: Rng, now: number) {
   if (s.phase !== "day") fail("You can only ignite during the day");
   const actor = requireAlive(s, a.playerId);
   if (actor.role !== "arsonist") fail("Only the arsonist can ignite");
@@ -510,11 +549,11 @@ function arsonistIgnite(s: GameState, a: OF<"ignite">, events: GameEvent[], rng:
     if (killPlayer(s, id, "ignite", events, rng)) killedIds.push(id);
   }
   events.push({ type: "ignite_result", to: "all", killedIds });
-  afterDeaths(s, events, killedIds, "day", rng);
+  afterDeaths(s, events, killedIds, "day", rng, now);
 }
 
 /** Guesser (Detective or Stalker) guesses a living player's exact role during the day. */
-function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng) {
+function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng, now: number) {
   if (s.phase !== "day") fail("Guesses are only allowed during the day");
   const guesser = requireAlive(s, a.playerId);
   if (!guesser.role || !ROLE_INFO[guesser.role].canGuess) fail("Your role cannot guess");
@@ -538,7 +577,7 @@ function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng) {
       guessedRole: a.role,
       correct: true,
     });
-    afterDeaths(s, events, [target.id], "day", rng);
+    afterDeaths(s, events, [target.id], "day", rng, now);
   } else {
     events.push({
       type: "guess_result",
@@ -546,7 +585,7 @@ function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng) {
       guesserId: guesser.id,
       correct: false,
     });
-    proceed(s, events, "day", rng);
+    proceed(s, events, "day", rng, now);
   }
 }
 
@@ -562,7 +601,7 @@ function startVote(s: GameState, a: OF<"startVote">, events: GameEvent[]) {
   events.push({ type: "vote_started", to: "all" });
 }
 
-function vote(s: GameState, a: OF<"vote">, events: GameEvent[], rng: Rng) {
+function vote(s: GameState, a: OF<"vote">, events: GameEvent[], rng: Rng, now: number) {
   if (s.phase !== "vote") fail("It is not time to vote");
   requireAlive(s, a.playerId);
   const target = requireTarget(s, a.targetId);
@@ -580,7 +619,7 @@ function vote(s: GameState, a: OF<"vote">, events: GameEvent[], rng: Rng) {
   if (eliminatedId) killPlayer(s, eliminatedId, "vote", events, rng);
   events.push({ type: "vote_result", to: "all", eliminatedId, tally: counts });
 
-  afterDeaths(s, events, eliminatedId ? [eliminatedId] : [], "night", rng);
+  afterDeaths(s, events, eliminatedId ? [eliminatedId] : [], "night", rng, now);
 }
 
 // ---------------------------------------------------------------------------
@@ -662,7 +701,7 @@ export function viewFor(state: GameState, viewerId: string): PlayerView {
 // ---------------------------------------------------------------------------
 
 function emptyNight(): NightState {
-  return { step: 0, wolfVotes: {}, seerTargets: {}, arsonistTargets: {} };
+  return { step: 0, wolfVotes: {}, seerTargets: {}, arsonistTargets: {}, stepStartedAt: null };
 }
 
 function cleanName(raw: string): string {

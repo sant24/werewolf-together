@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { createGame, transition, viewFor, EngineError } from "./engine";
+import { advanceIfTimedOut, createGame, transition, viewFor, EngineError, NIGHT_STEP_TIMEOUT_MS } from "./engine";
 import type { Action, GameState, Role, RoleConfig } from "./types";
 import { NIGHT_ORDER, configProblem, defaultConfig } from "./roles";
 
@@ -1694,6 +1694,71 @@ describe("arsonist", () => {
     expect(afterIgnite.players.find((p) => p.id === hitman)!.role).toBe("survivor"); // Hitman converted to Survivor
     expect(afterIgnite.evilKills).toBe(3); // ignite kills did NOT increment evilKills
   });
+
+  it("times out an AFK Arsonist without stalling the night, mirroring an AFK Seer with no public clues", () => {
+    let s = createGame("ABCD", "p0", "P0");
+    for (let i = 1; i < 5; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
+    s = step(s, {
+      type: "setRoles",
+      playerId: "p0",
+      config: full({ werewolf: 1, seer: 1, arsonist: 1, villager: 2 }),
+    }).state;
+    const t0 = 1_000;
+    s = transition(s, { type: "start", playerId: "p0" }, rng, t0).state;
+
+    const wolf = idOf(s, "werewolf");
+    const arso = idOf(s, "arsonist");
+    const v0 = idOf(s, "villager", 0);
+
+    // Wolf votes -> opens Seer turn at t0
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: v0 }, rng, t0).state;
+    expect(s.nightState.stepStartedAt).toBe(t0);
+    expect(advanceIfTimedOut(s, t0 + NIGHT_STEP_TIMEOUT_MS - 1, rng)).toBeNull();
+
+    // AFK Seer times out at t0 + NIGHT_STEP_TIMEOUT_MS -> opens Arsonist turn privately with no public events
+    const seerTimeout = advanceIfTimedOut(s, t0 + NIGHT_STEP_TIMEOUT_MS, rng)!;
+    expect(seerTimeout).not.toBeNull();
+    expect(seerTimeout.events.filter((e) => e.to === "all")).toEqual([]);
+    expect(seerTimeout.events.filter((e) => e.type === "night_turn")).toEqual([{ type: "night_turn", to: arso }]);
+    expect(seerTimeout.state.nightState.stepStartedAt).toBe(t0 + NIGHT_STEP_TIMEOUT_MS);
+
+    // Before another NIGHT_STEP_TIMEOUT_MS, Arsonist has not timed out yet
+    expect(advanceIfTimedOut(seerTimeout.state, t0 + 2 * NIGHT_STEP_TIMEOUT_MS - 1, rng)).toBeNull();
+
+    // AFK Arsonist times out at t0 + 2 * NIGHT_STEP_TIMEOUT_MS -> resolves night cleanly with no douse banked
+    const arsoTimeout = advanceIfTimedOut(seerTimeout.state, t0 + 2 * NIGHT_STEP_TIMEOUT_MS, rng)!;
+    expect(arsoTimeout).not.toBeNull();
+    expect(arsoTimeout.state.phase).toBe("day");
+    expect(arsoTimeout.state.doused).toEqual([]);
+    expect(arsoTimeout.state.nightState.stepStartedAt).toBeNull();
+    expect(arsoTimeout.events.filter((e) => e.to === "all")).toEqual([
+      { type: "night_result", to: "all", killedId: v0 },
+    ]);
+  });
+
+  it("times out an AFK Arsonist in an odd-night standoff so the wolf kill resolves and Evil wins", () => {
+    let s = startedWith(4, full({ werewolf: 1, arsonist: 1, villager: 2 }));
+    const wolf = idOf(s, "werewolf");
+    const arso = idOf(s, "arsonist");
+    const [v0, v1] = [idOf(s, "villager", 0), idOf(s, "villager", 1)];
+
+    s = wolfVotes(s, v0);
+    s = step(s, { type: "douse", playerId: arso, targetId: v1 }).state;
+    s = tieVoteToNight(s);
+    s = wolfVotes(s, v1); // Day 2: 2 alive (wolf + undoused arso) -> standoff
+    s = tieVoteToNight(s); // Night 3 (odd)
+    expect(s.round).toBe(3);
+
+    const tWolf = 5_000;
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: arso }, rng, tWolf).state;
+    expect(s.phase).toBe("night");
+
+    const timedOut = advanceIfTimedOut(s, tWolf + NIGHT_STEP_TIMEOUT_MS, rng)!;
+    expect(timedOut).not.toBeNull();
+    expect(timedOut.state.phase).toBe("ended");
+    expect(timedOut.state.winner).toBe("evil");
+    expect(timedOut.state.winners).toEqual([wolf]);
+  });
 });
 
 describe("day vote", () => {
@@ -1865,6 +1930,8 @@ describe("legacy state compatibility", () => {
     const legacy = structuredClone(base) as unknown as Record<string, unknown>;
     delete legacy.doused;
     delete (legacy.nightState as Record<string, unknown>).arsonistTargets;
+    delete (legacy.nightState as Record<string, unknown>).stepStartedAt;
+    expect(advanceIfTimedOut(legacy as unknown as GameState, 999_999, rng)).toBeNull();
 
     const afterWolf = step(legacy as unknown as GameState, { type: "wolfVote", playerId: wolf, targetId: v0 }).state;
     expect(afterWolf.doused).toEqual([]);

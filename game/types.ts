@@ -82,6 +82,8 @@ export interface NightState {
   wolfVotes: Record<string, string>; // werewolf id -> target id
   seerTargets: Record<string, string>; // seer id -> the player they inspected
   arsonistTargets: Record<string, string | null>; // arsonist id -> doused target id, or null if skipped
+  /** Unix ms timestamp when the current night step opened (null outside night or on legacy states). */
+  stepStartedAt: number | null;
 }
 
 /** The four groups roles are sorted into in the lobby. */
