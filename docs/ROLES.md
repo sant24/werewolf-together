@@ -2,12 +2,36 @@ WEREWOLF ONLINE: ROLE DEFINITIONS
 
 PHASES
 - night: wolf kill, Seer check, Arsonist douse
+  - Wolf skip kill: wolves can vote "no kill" (null). It doesn't count
+    toward Stalker guesses.
+  - Tied wolf vote: when the wolves tie (including a tie between a target
+    and "no kill"), notify the wolves privately and let them re-vote
+    until the step timer runs out (the 60s wolf timer runs from the start
+    of the wolf step and does not reset on re-votes). If still tied at
+    timeout, there is no kill that night.
+  - Wolves see teammates' targets: each wolf-pack member sees live votes
+    from other wolf-pack members over private channels only. Non-wolves
+    and the Arsonist never receive them.
 - night step timeouts: wolf kill = 60s (if wolves don't finish voting in
-  time, their votes are discarded and nobody is killed that night);
-  Seer check = 30s (no inspection); Arsonist douse = 30s (treated as
-  skipping dousing, no douse banked). Timeouts emit no public step events.
-- day (discussion): guesses and ignite allowed
-- voting: no guesses, no ignite. A tie means nobody is voted out; go to night
+  time, resolve using the votes already cast: a unique top target is
+  killed; a tie, "no kill" winning/tying, or no votes means nobody is
+  killed that night); Seer check = 30s (no inspection); Arsonist douse =
+  30s (treated as skipping dousing, no douse banked). Timeouts emit no
+  public step events.
+- day (discussion): guesses and ignite allowed.
+  - Vote to start voting: a strict majority of living players must agree
+    to start voting, and each player can retract their vote. Resets every
+    day, dead players don't count, and cannot be used during a Hunter
+    pause. After any daytime death, votes are re-checked and voting starts
+    immediately if the remaining votes now meet the strict majority. The
+    host has no special power to start voting.
+- voting: no guesses, no ignite.
+  - Skip vote: counts as a ballot for "nobody." If skip ties or beats the
+    top player, nobody is voted out and the game goes to night.
+  - A tie means nobody is voted out; go to night.
+  - Voting timeout: 60s (if not all living players have voted in time,
+    resolve using the votes cast so far; if none or tied with skip,
+    nobody is voted out and go to night).
 - hunter_shot (sub-phase): pauses the current phase and the game
   returns to it after the shot (timer paused too)
 

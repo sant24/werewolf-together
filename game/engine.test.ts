@@ -1,12 +1,15 @@
 import { describe, it, expect } from "vitest";
 import {
   advanceIfTimedOut,
+  canStartVote,
   createGame,
   isNightStepTimedOut,
+  isVoteTimedOut,
   transition,
   viewFor,
   EngineError,
   NIGHT_STEP_TIMEOUT_MS,
+  VOTE_TIMEOUT_MS,
   WOLF_STEP_TIMEOUT_MS,
 } from "./engine";
 import type { Action, GameState, Role, RoleConfig } from "./types";
@@ -72,9 +75,11 @@ function finishNightOne(s: GameState) {
 }
 
 function openVote(s: GameState) {
-  const caller =
-    s.players.find((p) => p.id === s.hostId && p.alive)?.id ?? s.players.find((p) => p.alive)!.id;
-  return step(s, { type: "startVote", playerId: caller }).state;
+  for (const p of s.players.filter((x) => x.alive)) {
+    if (s.phase === "vote") break;
+    s = step(s, { type: "startVote", playerId: p.id }).state;
+  }
+  return s;
 }
 
 /** Every living player votes for `target`, except `target` itself who votes for `fallback`. */
@@ -1412,7 +1417,11 @@ describe("arsonist", () => {
     const v1 = idOf(s, "villager", 1);
 
     const wRes = step(s, { type: "wolfVote", playerId: wolf, targetId: v0 });
-    expect(wRes.events).toEqual([{ type: "night_turn", to: seer }]);
+    expect(wRes.events.filter((e) => e.to === "all")).toEqual([]);
+    expect(wRes.events.filter((e) => e.type === "night_turn")).toEqual([{ type: "night_turn", to: seer }]);
+    expect(wRes.events.filter((e) => e.type === "wolf_votes_updated")).toEqual([
+      { type: "wolf_votes_updated", to: wolf, wolfVotes: { [wolf]: v0 }, tied: false },
+    ]);
     const sRes = step(wRes.state, { type: "seerAction", playerId: seer, targetId: v1 });
     // Only the Arsonist gets the private night_turn; no public event announces the Arsonist step
     expect(sRes.events.filter((e) => e.to === "all")).toEqual([]);
@@ -1769,7 +1778,7 @@ describe("arsonist", () => {
     expect(timedOut.state.winners).toEqual([wolf]);
   });
 
-  it("gives the wolf step a 60s timeout and discards incomplete wolf votes so nobody dies", () => {
+  it("resolves partial wolf votes with a unique plurality at 60s timeout", () => {
     let s = createGame("ABCD", "p0", "P0");
     for (let i = 1; i < 6; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
     s = step(s, {
@@ -1789,15 +1798,14 @@ describe("arsonist", () => {
     expect(isNightStepTimedOut(s, t0 + NIGHT_STEP_TIMEOUT_MS)).toBe(false);
     expect(advanceIfTimedOut(s, t0 + WOLF_STEP_TIMEOUT_MS - 1, rng)).toBeNull();
 
-    // At 60s, wolf step times out: partial wolfVotes cleared, Seer turn opens with no public events
+    // At 60s, wolf step times out: partial vote for v0 stays, Seer turn opens with no public events
     expect(isNightStepTimedOut(s, t0 + WOLF_STEP_TIMEOUT_MS)).toBe(true);
     const afterWolfTimeout = advanceIfTimedOut(s, t0 + WOLF_STEP_TIMEOUT_MS, rng)!;
     expect(afterWolfTimeout).not.toBeNull();
-    expect(afterWolfTimeout.state.nightState.wolfVotes).toEqual({});
     expect(afterWolfTimeout.events.filter((e) => e.to === "all")).toEqual([]);
     expect(afterWolfTimeout.events.filter((e) => e.type === "night_turn")).toEqual([{ type: "night_turn", to: seer }]);
 
-    // Seer acts -> night resolves with nobody killed and evilKills still 0
+    // Seer acts -> night resolves with v0 killed (unique plurality) and evilKills === 1
     const afterSeer = transition(
       afterWolfTimeout.state,
       { type: "seerAction", playerId: seer, targetId: wolf },
@@ -1805,12 +1813,12 @@ describe("arsonist", () => {
       t0 + WOLF_STEP_TIMEOUT_MS + 1_000,
     );
     expect(afterSeer.state.phase).toBe("day");
-    expect(afterSeer.state.players.every((p) => p.alive)).toBe(true);
-    expect(afterSeer.state.evilKills).toBe(0);
+    expect(afterSeer.state.players.find((p) => p.id === v0)!.alive).toBe(false);
+    expect(afterSeer.state.evilKills).toBe(1);
     expect(afterSeer.events.find((e) => e.type === "night_result")).toEqual({
       type: "night_result",
       to: "all",
-      killedId: null,
+      killedId: v0,
     });
   });
 
@@ -1826,6 +1834,114 @@ describe("arsonist", () => {
     expect(res.state.phase).toBe("day");
     expect(res.state.players.every((p) => p.alive)).toBe(true);
     expect(res.events).toEqual([{ type: "night_result", to: "all", killedId: null }]);
+  });
+});
+
+describe("wolf skip, ties, and live-vote privacy", () => {
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ ...NO_ROLES, ...c });
+
+  it("allows wolves to vote no kill (null) with no death and no Stalker kill credit", () => {
+    let s = startedWith(6, full({ werewolf: 1, stalker: 1, villager: 4 }));
+    const wolf = idOf(s, "werewolf");
+    const stalker = idOf(s, "stalker");
+
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: null }).state;
+    const res = step(s, { type: "wolfVote", playerId: stalker, targetId: null });
+    expect(res.state.phase).toBe("day");
+    expect(res.state.players.every((p) => p.alive)).toBe(true);
+    expect(res.state.evilKills).toBe(0);
+    expect(res.events.find((e) => e.type === "night_result")).toEqual({
+      type: "night_result",
+      to: "all",
+      killedId: null,
+    });
+  });
+
+  it("notifies living wolves privately on a tie (including target vs no-kill), lets them re-vote without resetting the 60s timer, and only gives live wolf votes to living wolf-pack members", () => {
+    let s = createGame("ABCD", "p0", "P0");
+    for (let i = 1; i < 8; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
+    s = step(s, {
+      type: "setRoles",
+      playerId: "p0",
+      config: full({ werewolf: 1, stalker: 1, arsonist: 1, seer: 1, hunter: 1, detective: 1, villager: 2 }),
+    }).state;
+    const t0 = 10_000;
+    s = transition(s, { type: "start", playerId: "p0" }, rng, t0).state;
+
+    const wolf = idOf(s, "werewolf");
+    const stalker = idOf(s, "stalker");
+    const arso = idOf(s, "arsonist");
+    const seer = idOf(s, "seer");
+    const hunter = idOf(s, "hunter");
+    const det = idOf(s, "detective");
+    const v0 = idOf(s, "villager", 0);
+    const v1 = idOf(s, "villager", 1);
+
+    // Wolf votes v0 at t0 + 5_000 -> live vote visible ONLY to living wolf-pack members
+    const first = transition(s, { type: "wolfVote", playerId: wolf, targetId: v0 }, rng, t0 + 5_000);
+    const updated = first.events.filter((e) => e.type === "wolf_votes_updated");
+    expect(updated).toHaveLength(2);
+    expect(updated).toEqual(
+      expect.arrayContaining([
+        { type: "wolf_votes_updated", to: wolf, wolfVotes: { [wolf]: v0 }, tied: false },
+        { type: "wolf_votes_updated", to: stalker, wolfVotes: { [wolf]: v0 }, tied: false },
+      ]),
+    );
+    for (const nonWolf of [arso, seer, hunter, det, v0, v1]) {
+      expect(first.events.some((e) => e.to === nonWolf)).toBe(false);
+      expect(viewFor(first.state, nonWolf).wolfVotes).toEqual({});
+      expect(viewFor(first.state, nonWolf).wolfTied).toBe(false);
+    }
+    expect(viewFor(first.state, stalker).wolfVotes).toEqual({ [wolf]: v0 });
+
+    // Stalker votes null ("no kill") at t0 + 20_000 -> tied between v0 and null!
+    const tiedRes = transition(first.state, { type: "wolfVote", playerId: stalker, targetId: null }, rng, t0 + 20_000);
+    expect(tiedRes.state.phase).toBe("night");
+    expect(tiedRes.state.nightState.step).toBe(0);
+    expect(tiedRes.state.nightState.stepStartedAt).toBe(t0); // timer did NOT reset on tie!
+    expect(tiedRes.state.nightState.wolfTied).toBe(true);
+    expect(viewFor(tiedRes.state, wolf).wolfTied).toBe(true);
+    expect(viewFor(tiedRes.state, stalker).wolfTied).toBe(true);
+    expect(viewFor(tiedRes.state, arso).wolfTied).toBe(false);
+    expect(viewFor(tiedRes.state, arso).wolfVotes).toEqual({});
+    const tiedEvs = tiedRes.events.filter((e) => e.type === "wolf_vote_tied");
+    expect(tiedEvs).toHaveLength(2);
+    expect(tiedEvs).toEqual(
+      expect.arrayContaining([
+        { type: "wolf_vote_tied", to: wolf },
+        { type: "wolf_vote_tied", to: stalker },
+      ]),
+    );
+    expect(tiedRes.events.filter((e) => e.to === "all")).toEqual([]);
+
+    // Re-vote at t0 + 30_000: Stalker switches to v1 -> still tied (v0 vs v1), timer STILL at t0
+    const retied = transition(tiedRes.state, { type: "wolfVote", playerId: stalker, targetId: v1 }, rng, t0 + 30_000);
+    expect(retied.state.phase).toBe("night");
+    expect(retied.state.nightState.stepStartedAt).toBe(t0);
+
+    // Branch A: if they don't break the tie before t0 + WOLF_STEP_TIMEOUT_MS, timeout resolves with NO kill
+    const timedOut = advanceIfTimedOut(retied.state, t0 + WOLF_STEP_TIMEOUT_MS, rng)!;
+    expect(timedOut).not.toBeNull();
+    expect(timedOut.state.nightState.step).toBe(1); // moved to Seer
+    const afterSeer = step(timedOut.state, { type: "seerAction", playerId: seer, targetId: wolf }).state;
+    const afterArso = step(afterSeer, { type: "douse", playerId: arso, targetId: v0 }).state;
+    expect(afterArso.phase).toBe("day");
+    expect(afterArso.players.every((p) => p.alive)).toBe(true);
+    expect(afterArso.evilKills).toBe(0);
+
+    // Branch B: Stalker breaks the tie by switching to v0 at t0 + 40_000 -> advances to Seer
+    const broken = transition(retied.state, { type: "wolfVote", playerId: stalker, targetId: v0 }, rng, t0 + 40_000);
+    expect(broken.state.nightState.wolfTied).toBe(false);
+    expect(broken.state.nightState.step).toBe(1);
+
+    // Dead wolf-pack member receives no live wolf votes or events on Night 2
+    let day = step(broken.state, { type: "seerAction", playerId: seer, targetId: wolf }).state;
+    day = step(day, { type: "douse", playerId: arso, targetId: v1 }).state;
+    const night2 = everyoneVotes(openVote(day), stalker, wolf); // Stalker voted out -> dead
+    const n2Wolf = step(night2, { type: "wolfVote", playerId: wolf, targetId: v1 });
+    expect(n2Wolf.events.some((e) => e.to === stalker)).toBe(false);
+    expect(viewFor(n2Wolf.state, stalker).wolfVotes).toEqual({});
+    expect(viewFor(n2Wolf.state, stalker).wolfTied).toBe(false);
   });
 });
 
@@ -1868,6 +1984,165 @@ describe("day vote", () => {
     const res = step(s, { type: "vote", playerId: villager, targetId: seer });
 
     expect(res.state.winner).toBe("evil");
+  });
+
+  it("handles skip vote ties, skip beating a player, and a player beating skip", () => {
+    const { s: afterNight, wolf, seer } = finishNightOne(startedGame(4));
+    const villager = idOf(afterNight, "villager");
+
+    // 1) Skip ties top player (1 wolf vs 1 skip vs 1 villager -> 1-1-1 tie) -> nobody out -> night
+    let s1 = openVote(afterNight);
+    s1 = step(s1, { type: "vote", playerId: wolf, targetId: villager }).state;
+    s1 = step(s1, { type: "vote", playerId: seer, targetId: wolf }).state;
+    s1 = step(s1, { type: "vote", playerId: villager, targetId: null }).state;
+    expect(s1.phase).toBe("night");
+    expect(s1.players.filter((p) => p.alive)).toHaveLength(3);
+
+    // 2) Skip beats top player (2 skip vs 1 wolf) -> nobody out -> night
+    let s2 = openVote(afterNight);
+    s2 = step(s2, { type: "vote", playerId: wolf, targetId: null }).state;
+    s2 = step(s2, { type: "vote", playerId: seer, targetId: null }).state;
+    s2 = step(s2, { type: "vote", playerId: villager, targetId: wolf }).state;
+    expect(s2.phase).toBe("night");
+    expect(s2.players.filter((p) => p.alive)).toHaveLength(3);
+
+    // 3) Player beats skip (2 wolf vs 1 skip) -> wolf eliminated -> good wins
+    let s3 = openVote(afterNight);
+    s3 = step(s3, { type: "vote", playerId: wolf, targetId: null }).state;
+    s3 = step(s3, { type: "vote", playerId: seer, targetId: wolf }).state;
+    s3 = step(s3, { type: "vote", playerId: villager, targetId: wolf }).state;
+    expect(s3.phase).toBe("ended");
+    expect(s3.winner).toBe("good");
+  });
+
+  it("resolves voting on the 60s timeout using ballots cast so far", () => {
+    const { s: afterNight, wolf, seer } = finishNightOne(startedGame(4));
+    const villager = idOf(afterNight, "villager");
+    const tVote = 20_000;
+
+    let s = step(afterNight, { type: "startVote", playerId: seer }).state;
+    s = transition(s, { type: "startVote", playerId: villager }, rng, tVote).state;
+    expect(s.phase).toBe("vote");
+    expect(s.voteStartedAt).toBe(tVote);
+    expect(isVoteTimedOut(s, tVote + VOTE_TIMEOUT_MS - 1)).toBe(false);
+
+    // Branch A: 0 ballots cast at timeout -> nobody eliminated -> night
+    const emptyTimeout = advanceIfTimedOut(s, tVote + VOTE_TIMEOUT_MS, rng)!;
+    expect(emptyTimeout.state.phase).toBe("night");
+    expect(emptyTimeout.state.voteStartedAt).toBeNull();
+    expect(emptyTimeout.events.find((e) => e.type === "vote_result")).toMatchObject({ eliminatedId: null });
+
+    // Branch B: 1 vote for wolf, others AFK -> wolf eliminated -> good wins
+    const oneVote = transition(s, { type: "vote", playerId: seer, targetId: wolf }, rng, tVote + 1_000).state;
+    const pluralTimeout = advanceIfTimedOut(oneVote, tVote + VOTE_TIMEOUT_MS, rng)!;
+    expect(pluralTimeout.state.phase).toBe("ended");
+    expect(pluralTimeout.state.winner).toBe("good");
+
+    // Branch C: 1 vote for wolf + 1 skip, 3rd AFK -> tie -> nobody eliminated -> night
+    const tiedSkip = transition(oneVote, { type: "vote", playerId: wolf, targetId: null }, rng, tVote + 2_000).state;
+    const tiedTimeout = advanceIfTimedOut(tiedSkip, tVote + VOTE_TIMEOUT_MS, rng)!;
+    expect(tiedTimeout.state.phase).toBe("night");
+    expect(tiedTimeout.events.find((e) => e.type === "vote_result")).toMatchObject({ eliminatedId: null });
+  });
+});
+
+describe("startVote majority and canStartVote", () => {
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ ...NO_ROLES, ...c });
+
+  it("requires a strict majority, allows retracting, gives the host no special power, resets each day, and rejects dead players / hunterShot", () => {
+    // 5 players -> wolf kills 1 Night 1 -> 4 living on Day 1 (strict majority = 3)
+    let s = playNight(startedGame(5), idOf(startedGame(5), "villager", 0)).state;
+    const host = s.hostId;
+    const living = s.players.filter((p) => p.alive).map((p) => p.id);
+    expect(living).toHaveLength(4);
+    expect(viewFor(s, host).startVoteNeeded).toBe(3);
+    expect(canStartVote(s, host)).toBe(true);
+
+    // Host vote alone does not start voting
+    s = step(s, { type: "startVote", playerId: host }).state;
+    expect(s.phase).toBe("day");
+    expect(viewFor(s, host).startVoteCount).toBe(1);
+    expect(viewFor(s, host).iVotedToStart).toBe(true);
+
+    // Second vote -> 2/3, still day
+    s = step(s, { type: "startVote", playerId: living[1] }).state;
+    expect(s.phase).toBe("day");
+    expect(viewFor(s, host).startVoteCount).toBe(2);
+
+    // Retracting drops back to 1/3
+    s = step(s, { type: "startVote", playerId: living[1], retract: true }).state;
+    expect(viewFor(s, host).startVoteCount).toBe(1);
+    expect(viewFor(s, living[1]).iVotedToStart).toBe(false);
+
+    // Two more votes -> 3/3 -> opens voting
+    s = step(s, { type: "startVote", playerId: living[1] }).state;
+    s = step(s, { type: "startVote", playerId: living[2] }).state;
+    expect(s.phase).toBe("vote");
+
+    // Tie vote -> Night 2 -> Day 2 resets startVoteVotes to 0
+    s = step(s, { type: "vote", playerId: living[0], targetId: living[1] }).state;
+    s = step(s, { type: "vote", playerId: living[1], targetId: living[2] }).state;
+    s = step(s, { type: "vote", playerId: living[2], targetId: living[0] }).state;
+    s = step(s, { type: "vote", playerId: living[3], targetId: living[0] }).state; // living[0] has 2? wait: tie 1-1-1-1:
+    // Note: living[0] got 2 votes (from 2 and 3)! Let's test reset after an explicit tie with 3 living or skip vote:
+    // Actually Night 2 only runs if nobody dies! Let's assert reset using a clean 4-player game with skip votes:
+    let s4 = finishNightOne(startedGame(4)).s; // 3 living: wolf, seer, villager
+    const v3 = s4.players.filter((p) => p.alive).map((p) => p.id);
+    s4 = step(s4, { type: "startVote", playerId: v3[0] }).state; // 1/2
+    s4 = step(s4, { type: "startVote", playerId: v3[1] }).state; // 2/2 -> vote
+    s4 = step(s4, { type: "vote", playerId: v3[0], targetId: null }).state;
+    s4 = step(s4, { type: "vote", playerId: v3[1], targetId: null }).state;
+    s4 = step(s4, { type: "vote", playerId: v3[2], targetId: null }).state; // Night 2
+    s4 = step(s4, { type: "wolfVote", playerId: idOf(s4, "werewolf"), targetId: null }).state;
+    s4 = step(s4, { type: "seerAction", playerId: idOf(s4, "seer"), targetId: idOf(s4, "werewolf") }).state;
+    expect(s4.phase).toBe("day");
+    expect(viewFor(s4, v3[0]).startVoteCount).toBe(0);
+
+    // Dead player cannot vote to start
+    const deadId = s4.players.find((p) => !p.alive)!.id;
+    expect(canStartVote(s4, deadId)).toBe(false);
+
+    // Rejected during hunterShot
+    const fresh5 = startedGame(5);
+    const paused = playNight(fresh5, idOf(fresh5, "hunter")).state;
+    expect(paused.phase).toBe("hunterShot");
+    expect(canStartVote(paused, paused.players.find((p) => p.alive)!.id)).toBe(false);
+    expect(() => step(paused, { type: "startVote", playerId: paused.players.find((p) => p.alive)!.id })).toThrow(
+      /discussion/,
+    );
+  });
+
+  it("recounts startVoteVotes after a daytime death and immediately opens voting if strict majority is now met", () => {
+    // 8 players -> Night 1 wolf kills villager (7 living), Night 2 wolf kills villager (6 living -> Day 2, Detective has 1 guess)
+    let s = startedWith(8, full({ werewolf: 1, detective: 1, hunter: 1, villager: 5 }));
+    const wolf = idOf(s, "werewolf");
+    const det = idOf(s, "detective");
+    const hunter = idOf(s, "hunter");
+
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: idOf(s, "villager", 0) }).state;
+    // Day 1: 7 living (need 4). Skip vote to Night 2:
+    s = openVote(s);
+    for (const p of s.players.filter((x) => x.alive)) {
+      s = step(s, { type: "vote", playerId: p.id, targetId: null }).state;
+    }
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: idOf(s, "villager", 0) }).state;
+    // Day 2: 6 living (strict majority = 4). Three living players (not including Hunter) vote to start: 3/4
+    expect(s.phase).toBe("day");
+    const voters = s.players.filter((p) => p.alive && p.id !== hunter).slice(0, 3);
+    for (const v of voters) s = step(s, { type: "startVote", playerId: v.id }).state;
+    expect(s.phase).toBe("day");
+    expect(viewFor(s, det).startVoteCount).toBe(3);
+    expect(viewFor(s, det).startVoteNeeded).toBe(4);
+
+    // Detective guesses Hunter -> Hunter dies and shoots another non-voter villager -> 4 living left (need 3), 3 startVotes remain -> opens voting automatically!
+    const paused = step(s, { type: "guess", playerId: det, targetId: hunter, role: "hunter" }).state;
+    expect(paused.phase).toBe("hunterShot");
+    const nonVoter = paused.players.find(
+      (p) => p.alive && !voters.some((v) => v.id === p.id),
+    )!.id;
+    const afterShot = step(paused, { type: "hunterAction", playerId: hunter, targetId: nonVoter });
+    expect(afterShot.state.phase).toBe("vote");
+    expect(afterShot.events.some((e) => e.type === "vote_started")).toBe(true);
   });
 });
 
@@ -1997,8 +2272,11 @@ describe("legacy state compatibility", () => {
 
     const legacy = structuredClone(base) as unknown as Record<string, unknown>;
     delete legacy.doused;
+    delete legacy.startVoteVotes;
+    delete legacy.voteStartedAt;
     delete (legacy.nightState as Record<string, unknown>).arsonistTargets;
     delete (legacy.nightState as Record<string, unknown>).stepStartedAt;
+    delete (legacy.nightState as Record<string, unknown>).wolfTied;
     expect(advanceIfTimedOut(legacy as unknown as GameState, 999_999, rng)).toBeNull();
 
     const afterWolf = step(legacy as unknown as GameState, { type: "wolfVote", playerId: wolf, targetId: v0 }).state;

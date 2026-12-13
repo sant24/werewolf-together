@@ -81,6 +81,12 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
         : `${nameOf(event.guesserId)} guessed wrong and died`;
     case "vote_started":
       return "Voting has begun";
+    case "start_vote_updated":
+      return null;
+    case "wolf_votes_updated":
+      return null;
+    case "wolf_vote_tied":
+      return "Wolf vote is tied — re-vote before time runs out";
     case "vote_result":
       return event.eliminatedId
         ? `${nameOf(event.eliminatedId)} was voted out`
@@ -274,7 +280,6 @@ export default function RoomClient({ code }: { code: string }) {
   const players = view.players;
   const alivePlayers = players.filter((p) => p.alive);
   const isHost = !!me && view.hostId === me.id;
-  const hostAlive = players.some((p) => p.id === view.hostId && p.alive);
   const nameOf = (id: string) => players.find((p) => p.id === id)?.name ?? "Someone";
 
   if (!me) {
@@ -383,16 +388,36 @@ export default function RoomClient({ code }: { code: string }) {
         }
         if (nightRole === "werewolf") {
           const targets = alivePlayers.filter((p) => !p.role || !isWolfPack(p.role));
+          const wolfVoteEntries = Object.entries(view!.wolfVotes);
           return (
             <div className="space-y-2">
+              {view!.wolfTied && (
+                <p className="text-sm text-amber-400">Wolf vote is tied. Re-vote before time runs out.</p>
+              )}
               <Picker
                 prompt="Choose who the werewolves kill tonight:"
                 players={targets}
                 busy={busy}
                 onPick={(id) => act({ type: "wolfVote", targetId: id })}
               />
+              <button
+                className={secondaryButton}
+                disabled={busy}
+                onClick={() => act({ type: "wolfVote", targetId: null })}
+              >
+                Skip kill (no kill)
+              </button>
+              {wolfVoteEntries.length > 0 && (
+                <ul className="space-y-0.5 text-xs text-neutral-400">
+                  {wolfVoteEntries.map(([wolfId, targetId]) => (
+                    <li key={wolfId}>
+                      {nameOf(wolfId)} → {targetId === null ? "No kill" : nameOf(targetId)}
+                    </li>
+                  ))}
+                </ul>
+              )}
               {view!.hasActed && (
-                <p className="text-sm text-neutral-400">Vote sent. You can change it until all werewolves have voted.</p>
+                <p className="text-sm text-neutral-400">Vote sent. You can change it until the step ends.</p>
               )}
             </div>
           );
@@ -436,7 +461,6 @@ export default function RoomClient({ code }: { code: string }) {
     }
 
     if (view!.phase === "day") {
-      const canStartVote = isHost || !hostAlive;
       return (
         <div className="space-y-3">
           <p className="text-neutral-300">It is daytime. Discuss who the werewolf might be.</p>
@@ -453,12 +477,16 @@ export default function RoomClient({ code }: { code: string }) {
               onGuess={(targetId, role) => act({ type: "guess", targetId, role })}
             />
           )}
-          {canStartVote ? (
-            <button className={primaryButton} disabled={busy} onClick={() => act({ type: "startVote" })}>
-              Start the vote
+          {view!.canStartVote && (
+            <button
+              className={view!.iVotedToStart ? secondaryButton : primaryButton}
+              disabled={busy}
+              onClick={() => act({ type: "startVote", retract: view!.iVotedToStart })}
+            >
+              {view!.iVotedToStart
+                ? `Retract start vote (${view!.startVoteCount}/${view!.startVoteNeeded})`
+                : `Vote to start voting (${view!.startVoteCount}/${view!.startVoteNeeded})`}
             </button>
-          ) : (
-            <p className="text-sm text-neutral-400">The host will start the vote.</p>
           )}
         </div>
       );
@@ -473,7 +501,14 @@ export default function RoomClient({ code }: { code: string }) {
           busy={busy}
           onPick={(id) => act({ type: "vote", targetId: id })}
         />
-        {view!.hasActed && <p className="text-sm text-neutral-400">Vote sent. You can change it until everyone has voted.</p>}
+        <button
+          className={secondaryButton}
+          disabled={busy}
+          onClick={() => act({ type: "vote", targetId: null })}
+        >
+          Skip vote
+        </button>
+        {view!.hasActed && <p className="text-sm text-neutral-400">Vote sent. You can change it until voting ends.</p>}
       </div>
     );
   }

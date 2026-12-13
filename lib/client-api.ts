@@ -21,11 +21,11 @@ export type ClientAction =
   | { type: "start" }
   | { type: "returnToLobby" }
   | { type: "leave" }
-  | { type: "startVote" }
+  | { type: "startVote"; retract?: boolean }
   | { type: "ignite" }
-  | { type: "douse"; targetId: string | null }
+  | { type: "douse" | "wolfVote" | "vote"; targetId: string | null }
   | { type: "guess"; targetId: string; role: Role }
-  | { type: "wolfVote" | "seerAction" | "hunterAction" | "vote"; targetId: string };
+  | { type: "seerAction" | "hunterAction"; targetId: string };
 
 const sessionKey = (code: string) => `werewolf:${code}`;
 

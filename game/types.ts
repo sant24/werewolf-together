@@ -79,7 +79,8 @@ export interface Player {
 export interface NightState {
   /** Which entry of NIGHT_ORDER (game/roles.ts) is acting right now. */
   step: number;
-  wolfVotes: Record<string, string>; // werewolf id -> target id
+  wolfVotes: Record<string, string | null>; // werewolf id -> target id, or null for "no kill"
+  wolfTied: boolean; // true while all living wolves have voted and top choices are tied
   seerTargets: Record<string, string>; // seer id -> the player they inspected
   arsonistTargets: Record<string, string | null>; // arsonist id -> doused target id, or null if skipped
   /** Unix ms timestamp when the current night step opened (null outside night or on legacy states). */
@@ -108,7 +109,9 @@ export interface GameState {
   round: number;
   players: Player[];
   nightState: NightState;
-  votes: Record<string, string>; // voter id -> target id
+  votes: Record<string, string | null>; // voter id -> target id, or null for skip
+  startVoteVotes: string[]; // living player ids currently voting to start voting
+  voteStartedAt: number | null; // Unix ms timestamp when voting began (null outside vote)
   hunterShot: HunterShotState | null;
   roleConfig: RoleConfig | null; // null = automatic
   settings: GameSettings;
@@ -129,14 +132,14 @@ export type Action =
   | { type: "setSettings"; playerId: string; settings: GameSettings } // host only, lobby only
   | { type: "start"; playerId: string }
   | { type: "returnToLobby"; playerId: string } // host only, after the game has ended
-  | { type: "wolfVote"; playerId: string; targetId: string }
+  | { type: "wolfVote"; playerId: string; targetId: string | null }
   | { type: "seerAction"; playerId: string; targetId: string }
   | { type: "douse"; playerId: string; targetId: string | null }
   | { type: "ignite"; playerId: string }
   | { type: "hunterAction"; playerId: string; targetId: string } // the dead hunter's shot
   | { type: "guess"; playerId: string; targetId: string; role: Role }
-  | { type: "startVote"; playerId: string }
-  | { type: "vote"; playerId: string; targetId: string };
+  | { type: "startVote"; playerId: string; retract?: boolean }
+  | { type: "vote"; playerId: string; targetId: string | null };
 
 /**
  * Events produced by a transition. `to` says who may see it:
@@ -154,6 +157,8 @@ export type GameEvent =
   | { type: "role_assigned"; to: string; role: Role; teammates: string[] }
   | { type: "night_started"; to: "all"; round: number }
   | { type: "night_turn"; to: string } // private: your role's turn to act has begun
+  | { type: "wolf_votes_updated"; to: string; wolfVotes: Record<string, string | null>; tied: boolean } // private: living wolf-pack only
+  | { type: "wolf_vote_tied"; to: string } // private: living wolf-pack only
   | { type: "returned_to_lobby"; to: "all" }
   | { type: "seer_result"; to: string; targetId: string; role: Role } // the seer sees the exact role
   | { type: "doused"; to: string; targetId: string } // private: Arsonist doused a player
@@ -163,6 +168,7 @@ export type GameEvent =
   | { type: "hunter_shot"; to: "all"; hunterId: string; targetId: string }
   | { type: "guess_result"; to: "all"; guesserId: string; targetId: string; guessedRole: Role; correct: true }
   | { type: "guess_result"; to: "all"; guesserId: string; correct: false }
+  | { type: "start_vote_updated"; to: "all"; count: number; needed: number }
   | { type: "vote_started"; to: "all" }
   | {
       type: "vote_result";
@@ -198,6 +204,18 @@ export interface PlayerView {
   myGuesses: number;
   /** If I am an Arsonist: living player ids currently doused. Empty for everyone else. */
   myDoused: string[];
+  /** If I am a living wolf-pack member during night: live wolf votes. Empty for everyone else. */
+  wolfVotes: Record<string, string | null>;
+  /** True only for a living wolf-pack member during night when the wolf vote is tied. */
+  wolfTied: boolean;
+  /** Number of living players currently voting to start voting during the day. */
+  startVoteCount: number;
+  /** Strict majority of living players needed to start voting. */
+  startVoteNeeded: number;
+  /** True if I am currently voting to start voting. */
+  iVotedToStart: boolean;
+  /** True if I am allowed to vote/retract to start voting right now. */
+  canStartVote: boolean;
   /** Set during the "hunterShot" phase so the UI knows whose shot it is. */
   hunterShot: { hunterId: string } | null;
 }

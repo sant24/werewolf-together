@@ -42,6 +42,8 @@ export const MIN_PLAYERS = 4;
 export const MAX_PLAYERS = 20;
 export const WOLF_STEP_TIMEOUT_MS = 60_000;
 export const NIGHT_STEP_TIMEOUT_MS = 30_000;
+export const VOTE_TIMEOUT_MS = 60_000;
+const SKIP_VOTE = "skip";
 const MAX_NAME_LENGTH = 20;
 
 function fail(message: string): never {
@@ -61,6 +63,8 @@ export function createGame(code: string, hostId: string, hostName: string): Game
     players: [{ id: hostId, name: cleanName(hostName), role: null, alive: true }],
     nightState: emptyNight(),
     votes: {},
+    startVoteVotes: [],
+    voteStartedAt: null,
     hunterShot: null,
     roleConfig: null,
     settings: { endGameOnNeutralWin: false },
@@ -85,6 +89,7 @@ export function normalizeState(raw: GameState): GameState {
     nightState: {
       step: raw.nightState?.step ?? 0,
       wolfVotes: raw.nightState?.wolfVotes ?? {},
+      wolfTied: !!raw.nightState?.wolfTied,
       seerTargets: raw.nightState?.seerTargets ?? {},
       arsonistTargets: raw.nightState?.arsonistTargets ?? {},
       stepStartedAt:
@@ -93,6 +98,9 @@ export function normalizeState(raw: GameState): GameState {
           : null,
     },
     votes: raw.votes ?? {},
+    startVoteVotes: Array.isArray(raw.startVoteVotes) ? raw.startVoteVotes : [],
+    voteStartedAt:
+      typeof raw.voteStartedAt === "number" && Number.isFinite(raw.voteStartedAt) ? raw.voteStartedAt : null,
     hunterShot: raw.hunterShot ?? null,
     roleConfig,
     settings: {
@@ -162,7 +170,7 @@ export function transition(
       guess(next, action, events, rng, now);
       break;
     case "startVote":
-      startVote(next, action, events);
+      startVote(next, action, events, now);
       break;
     case "vote":
       vote(next, action, events, rng, now);
@@ -190,10 +198,24 @@ export function isNightStepTimedOut(state: GameState, now: number = Date.now()):
   return now - startedAt >= nightStepTimeoutMs(role);
 }
 
+/** True when the voting phase has exceeded VOTE_TIMEOUT_MS. */
+export function isVoteTimedOut(state: GameState, now: number = Date.now()): boolean {
+  if (state.phase !== "vote") return false;
+  const startedAt = state.voteStartedAt;
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return false;
+  return now - startedAt >= VOTE_TIMEOUT_MS;
+}
+
+/** True when the current night step or voting phase has exceeded its timeout. */
+export function isTimedOut(state: GameState, now: number = Date.now()): boolean {
+  return isNightStepTimedOut(state, now) || isVoteTimedOut(state, now);
+}
+
 /**
- * If the current night step has exceeded its timeout, treats AFK actors on that step as having
- * timed out (wolves: votes discarded so no one dies; Seer/Arsonist: skipped) and advances the
- * night without emitting public step events.
+ * If the current night step or voting phase has exceeded its timeout, advances the game:
+ * - Wolf step timeout: resolves using votes already cast (unique top target killed; tie/no kill/empty -> no kill).
+ * - Seer/Arsonist timeout: treated as skipping without emitting public step events.
+ * - Vote timeout: resolves using ballots cast so far.
  */
 export function advanceIfTimedOut(
   state: GameState,
@@ -201,12 +223,18 @@ export function advanceIfTimedOut(
   rng: Rng = Math.random,
 ): TransitionResult | null {
   const next = normalizeState(structuredClone(state));
+  const events: GameEvent[] = [];
+
+  if (isVoteTimedOut(next, now)) {
+    resolveVote(next, events, rng, now);
+    return { state: next, events };
+  }
+
   if (!isNightStepTimedOut(next, now)) return null;
 
-  const events: GameEvent[] = [];
   const role = NIGHT_ORDER[next.nightState.step];
   if (role === "werewolf") {
-    next.nightState.wolfVotes = {}; // wolves did not finish/agree in time -> nobody dies tonight
+    next.nightState.wolfTied = false; // resolveNight uses whatever wolfVotes were already cast
     next.nightState.step += 1;
     advanceNight(next, events, rng, true, now);
   } else if (role === "arsonist") {
@@ -221,6 +249,12 @@ export function advanceIfTimedOut(
     advanceNight(next, events, rng, true, now);
   }
   return { state: next, events };
+}
+
+/** True if `playerId` is allowed to vote/retract to start voting right now. */
+export function canStartVote(state: GameState, playerId: string): boolean {
+  if (state.phase !== "day") return false;
+  return !!state.players.find((p) => p.id === playerId)?.alive;
 }
 
 type OF<T extends Action["type"]> = Extract<Action, { type: T }>;
@@ -268,6 +302,8 @@ function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]
   s.evilKills = 0;
   s.dayGrantRound = 0;
   s.votes = {};
+  s.startVoteVotes = [];
+  s.voteStartedAt = null;
   s.hunterShot = null;
   s.nightState = emptyNight();
   for (const p of s.players) {
@@ -322,6 +358,8 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng, now:
   s.dayGrantRound = 0;
   s.winner = null;
   s.winners = [];
+  s.startVoteVotes = [];
+  s.voteStartedAt = null;
 
   const roles = shuffle(buildRoles(config), rng);
   s.players.forEach((p, i) => {
@@ -353,6 +391,8 @@ function beginNight(s: GameState, events: GameEvent[], rng: Rng, now: number) {
   s.round += 1;
   s.nightState = emptyNight();
   s.votes = {};
+  s.startVoteVotes = [];
+  s.voteStartedAt = null;
   events.push({ type: "night_started", to: "all", round: s.round });
   advanceNight(s, events, rng, true, now); // open the first turn (skipping roles nobody plays)
 }
@@ -368,10 +408,31 @@ function nightActor(s: GameState, playerId: string, role: Role): Player {
 
 function wolfVote(s: GameState, a: OF<"wolfVote">, events: GameEvent[], rng: Rng, now: number) {
   nightActor(s, a.playerId, "werewolf");
-  const target = requireTarget(s, a.targetId);
-  if (target.role && isWolfPack(target.role)) fail("Werewolves cannot target each other");
+  if (a.targetId !== null) {
+    const target = requireTarget(s, a.targetId);
+    if (target.role && isWolfPack(target.role)) fail("Werewolves cannot target each other");
+    s.nightState.wolfVotes[a.playerId] = target.id;
+  } else {
+    s.nightState.wolfVotes[a.playerId] = null; // "no kill"
+  }
 
-  s.nightState.wolfVotes[a.playerId] = target.id; // wolves may change their vote until all have voted
+  const pack = nightActors(s, "werewolf");
+  const allVoted = pack.every((p) => Object.prototype.hasOwnProperty.call(s.nightState.wolfVotes, p.id));
+  const top = topTargets(tallyVotes(s.nightState.wolfVotes));
+  const tied = allVoted && top.length > 1;
+  s.nightState.wolfTied = tied;
+
+  // Only living wolf-pack members ever receive live wolf votes or tie notices.
+  for (const wolf of pack) {
+    events.push({
+      type: "wolf_votes_updated",
+      to: wolf.id,
+      wolfVotes: { ...s.nightState.wolfVotes },
+      tied,
+    });
+    if (tied) events.push({ type: "wolf_vote_tied", to: wolf.id });
+  }
+
   advanceNight(s, events, rng, false, now);
 }
 
@@ -453,8 +514,9 @@ function advanceNight(s: GameState, events: GameEvent[], rng: Rng, announce = fa
 }
 
 function resolveNight(s: GameState, events: GameEvent[], rng: Rng, now: number) {
-  const top = topTargets(tally(s.nightState.wolfVotes));
-  const victimId = top.length > 0 ? top[Math.floor(rng() * top.length)] : null; // split votes: random among tied
+  const top = topTargets(tallyVotes(s.nightState.wolfVotes));
+  const winner = top.length === 1 ? top[0] : null; // ties or empty votes mean no kill
+  const victimId = winner && winner !== SKIP_VOTE ? winner : null;
 
   const killed = victimId ? killPlayer(s, victimId, "night", events, rng) : false;
   if (killed) recordEvilKill(s);
@@ -497,22 +559,53 @@ function afterDeaths(
 /** Checks for a winner, otherwise moves on to the day discussion or the next night. */
 function proceed(s: GameState, events: GameEvent[], next: "day" | "night", rng: Rng, now: number) {
   if (checkWin(s, events)) return;
-  if (next === "day") beginDay(s);
+  if (next === "day") beginDay(s, events, now);
   else beginNight(s, events, rng, now);
 }
 
-/** Enters day discussion and grants Detectives a guess once per even round (Day 2, 4, 6, ...). */
-function beginDay(s: GameState) {
+/** Strict majority of living players required to start voting. */
+function startVoteNeeded(s: GameState): number {
+  return Math.floor(s.players.filter((p) => p.alive).length / 2) + 1;
+}
+
+function pruneStartVotes(s: GameState): string[] {
+  const living = new Set(s.players.filter((p) => p.alive).map((p) => p.id));
+  s.startVoteVotes = (s.startVoteVotes ?? []).filter((id) => living.has(id));
+  return s.startVoteVotes;
+}
+
+function openVotingPhase(s: GameState, events: GameEvent[], now: number) {
+  s.phase = "vote";
+  s.votes = {};
+  s.startVoteVotes = [];
+  s.voteStartedAt = now;
+  events.push({ type: "vote_started", to: "all" });
+}
+
+/**
+ * Enters day discussion. On a new round, grants Detectives a guess (even rounds) and clears
+ * startVoteVotes. When returning to the same day after a daytime death, re-checks if remaining
+ * start-vote ballots now reach strict majority.
+ */
+function beginDay(s: GameState, events: GameEvent[], now: number) {
   s.phase = "day";
+  s.voteStartedAt = null;
   s.guesses ??= {};
   const granted = s.dayGrantRound ?? 0;
   if (granted < s.round) {
     s.dayGrantRound = s.round;
+    s.startVoteVotes = [];
     if (s.round % 2 === 0) {
       for (const p of alive(s, "detective")) {
         s.guesses[p.id] = (s.guesses[p.id] ?? 0) + 1;
       }
     }
+    return;
+  }
+
+  const votes = pruneStartVotes(s);
+  if (votes.length >= startVoteNeeded(s)) {
+    openVotingPhase(s, events, now);
   }
 }
 
@@ -608,32 +701,50 @@ function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng, now:
   }
 }
 
-/** Host moves the game from discussion to voting (any living player if the host is dead). */
-function startVote(s: GameState, a: OF<"startVote">, events: GameEvent[]) {
+/** Living players vote (or retract) to start voting; a strict majority opens the vote. */
+function startVote(s: GameState, a: OF<"startVote">, events: GameEvent[], now: number) {
   if (s.phase !== "day") fail("It is not the discussion phase");
-  const actor = requireAlive(s, a.playerId);
-  const host = s.players.find((p) => p.id === s.hostId);
-  if (host?.alive && actor.id !== host.id) fail("Only the host can start the vote");
+  requireAlive(s, a.playerId);
+  if (!canStartVote(s, a.playerId)) fail("You cannot start the vote right now");
 
-  s.phase = "vote";
-  s.votes = {};
-  events.push({ type: "vote_started", to: "all" });
+  const votes = pruneStartVotes(s);
+  if (a.retract) {
+    s.startVoteVotes = votes.filter((id) => id !== a.playerId);
+  } else if (!votes.includes(a.playerId)) {
+    votes.push(a.playerId);
+  }
+
+  const needed = startVoteNeeded(s);
+  if (s.startVoteVotes.length >= needed) {
+    openVotingPhase(s, events, now);
+  } else {
+    events.push({ type: "start_vote_updated", to: "all", count: s.startVoteVotes.length, needed });
+  }
 }
 
 function vote(s: GameState, a: OF<"vote">, events: GameEvent[], rng: Rng, now: number) {
   if (s.phase !== "vote") fail("It is not time to vote");
   requireAlive(s, a.playerId);
-  const target = requireTarget(s, a.targetId);
-  if (target.id === a.playerId) fail("You cannot vote for yourself");
-
-  s.votes[a.playerId] = target.id; // votes may be changed until everyone has voted
+  if (a.targetId !== null) {
+    const target = requireTarget(s, a.targetId);
+    if (target.id === a.playerId) fail("You cannot vote for yourself");
+    s.votes[a.playerId] = target.id; // votes may be changed until everyone has voted
+  } else {
+    s.votes[a.playerId] = null; // skip ballot for "nobody"
+  }
 
   const living = s.players.filter((p) => p.alive);
-  if (!living.every((p) => s.votes[p.id])) return;
+  if (!living.every((p) => Object.prototype.hasOwnProperty.call(s.votes, p.id))) return;
 
-  const counts = tally(s.votes);
+  resolveVote(s, events, rng, now);
+}
+
+function resolveVote(s: GameState, events: GameEvent[], rng: Rng, now: number) {
+  s.voteStartedAt = null;
+  const counts = tallyVotes(s.votes);
   const top = topTargets(counts);
-  const eliminatedId = top.length === 1 ? top[0] : null; // a tie eliminates nobody
+  const winner = top.length === 1 ? top[0] : null; // if skip ties or beats top player, nobody is voted out
+  const eliminatedId = winner && winner !== SKIP_VOTE ? winner : null;
 
   if (eliminatedId) killPlayer(s, eliminatedId, "vote", events, rng);
   events.push({ type: "vote_result", to: "all", eliminatedId, tally: counts });
@@ -653,6 +764,8 @@ function checkWin(s: GameState, events: GameEvent[]): boolean {
   s.phase = "ended";
   s.winner = winner;
   s.winners = winnersFor(s, winner);
+  s.voteStartedAt = null;
+  s.startVoteVotes = [];
 
   const roles: Record<string, Role> = {};
   for (const p of s.players) roles[p.id] = p.role as Role;
@@ -682,12 +795,15 @@ export function viewFor(state: GameState, viewerId: string): PlayerView {
       const night = myNightRole ? ROLE_INFO[myNightRole].night : undefined;
       if (night) hasActed = night.hasActed(s, me);
     } else if (s.phase === "vote") {
-      hasActed = !!s.votes[me.id];
+      hasActed = Object.prototype.hasOwnProperty.call(s.votes, me.id);
     }
   }
 
   const myNightTurn =
     s.phase === "night" && !!me?.alive && !!myNightRole && NIGHT_ORDER[s.nightState.step] === myNightRole;
+  const isLivingWolf = !!me?.alive && !!me.role && isWolfPack(me.role);
+  const livingIds = new Set(s.players.filter((p) => p.alive).map((p) => p.id));
+  const validStartVotes = (s.startVoteVotes ?? []).filter((id) => livingIds.has(id));
 
   return {
     code: s.code,
@@ -711,6 +827,12 @@ export function viewFor(state: GameState, viewerId: string): PlayerView {
     myGoalDone: !!me && (s.neutralWinners ?? []).includes(me.id),
     myGuesses: me?.alive ? (s.guesses?.[me.id] ?? 0) : 0,
     myDoused: me?.role === "arsonist" ? [...s.doused] : [],
+    wolfVotes: isLivingWolf && s.phase === "night" ? { ...s.nightState.wolfVotes } : {},
+    wolfTied: isLivingWolf && s.phase === "night" && !!s.nightState.wolfTied,
+    startVoteCount: validStartVotes.length,
+    startVoteNeeded: startVoteNeeded(s),
+    iVotedToStart: !!me && validStartVotes.includes(me.id),
+    canStartVote: !!me && canStartVote(s, me.id),
     hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterIds[0] } : null,
   };
 }
@@ -720,7 +842,7 @@ export function viewFor(state: GameState, viewerId: string): PlayerView {
 // ---------------------------------------------------------------------------
 
 function emptyNight(): NightState {
-  return { step: 0, wolfVotes: {}, seerTargets: {}, arsonistTargets: {}, stepStartedAt: null };
+  return { step: 0, wolfVotes: {}, wolfTied: false, seerTargets: {}, arsonistTargets: {}, stepStartedAt: null };
 }
 
 function cleanName(raw: string): string {
@@ -757,18 +879,24 @@ function killPlayer(s: GameState, id: string, cause: DeathCause, events: GameEve
   const victim = s.players.find((x) => x.id === id);
   if (!victim || !victim.alive) return false;
   victim.alive = false;
+  s.startVoteVotes = (s.startVoteVotes ?? []).filter((pid) => pid !== victim.id);
   for (const role of ROLES) ROLE_INFO[role].onPlayerDied?.(makeContext(s, events, rng), victim, cause);
   return true;
 }
 
-function tally(votes: Record<string, string>): Record<string, number> {
+function tallyVotes(votes: Record<string, string | null>): Record<string, number> {
   const counts: Record<string, number> = {};
-  for (const target of Object.values(votes)) counts[target] = (counts[target] ?? 0) + 1;
+  for (const target of Object.values(votes)) {
+    const key = target ?? SKIP_VOTE;
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
   return counts;
 }
 
 function topTargets(counts: Record<string, number>): string[] {
-  const max = Math.max(...Object.values(counts));
+  const values = Object.values(counts);
+  if (values.length === 0) return [];
+  const max = Math.max(...values);
   return Object.keys(counts).filter((id) => counts[id] === max);
 }
 

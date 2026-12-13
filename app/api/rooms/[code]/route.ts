@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { advanceIfTimedOut, isNightStepTimedOut, viewFor } from "@/game/engine";
+import { advanceIfTimedOut, isTimedOut, viewFor } from "@/game/engine";
 import { publishEvents } from "@/lib/ably";
 import { loadGame, saveGame, withGameLock } from "@/lib/redis";
 import { roomCodeSchema } from "@/lib/schemas";
@@ -14,7 +14,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ code: string }>
     let state = await loadGame(code);
     if (!state) throw new HttpError(404, "Room not found");
 
-    if (isNightStepTimedOut(state)) {
+    if (isTimedOut(state)) {
       const result = await withGameLock(code, async () => {
         const current = await loadGame(code);
         if (!current) throw new HttpError(404, "Room not found");
