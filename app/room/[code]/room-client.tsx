@@ -798,23 +798,49 @@ function GameSettingsPanel({
 }) {
   if (!isHost) {
     return (
-      <p className="text-sm text-neutral-300">
-        <span className="text-neutral-500">Game ends when a neutral role wins: </span>
-        {settings.endGameOnNeutralWin ? "yes" : "no"}
-      </p>
+      <div className="space-y-1 text-sm text-neutral-300">
+        <p>
+          <span className="text-neutral-500">Game ends when a neutral role wins: </span>
+          {settings.endGameOnNeutralWin ? "yes" : "no"}
+        </p>
+        <p>
+          <span className="text-neutral-500">Day discussion duration: </span>
+          {settings.dayDurationSeconds}s
+        </p>
+      </div>
     );
   }
   return (
-    <label className="flex items-center justify-between rounded-lg border border-neutral-800 p-3 text-sm">
-      <span>End the game when a Jester or Hitman wins</span>
-      <input
-        type="checkbox"
-        className="h-5 w-5"
-        checked={settings.endGameOnNeutralWin}
-        disabled={busy}
-        onChange={(e) => onChange({ ...settings, endGameOnNeutralWin: e.target.checked })}
-      />
-    </label>
+    <div className="space-y-2">
+      <label className="flex items-center justify-between rounded-lg border border-neutral-800 p-3 text-sm">
+        <span>End the game when a Jester or Hitman wins</span>
+        <input
+          type="checkbox"
+          className="h-5 w-5"
+          checked={settings.endGameOnNeutralWin}
+          disabled={busy}
+          onChange={(e) => onChange({ ...settings, endGameOnNeutralWin: e.target.checked })}
+        />
+      </label>
+      <label className="flex items-center justify-between rounded-lg border border-neutral-800 p-3 text-sm">
+        <span>Day discussion limit (seconds)</span>
+        <input
+          type="number"
+          min={15}
+          max={1800}
+          step={15}
+          className="w-24 rounded border border-neutral-700 bg-neutral-900 px-2 py-1 text-right text-sm"
+          value={settings.dayDurationSeconds}
+          disabled={busy}
+          onChange={(e) => {
+            const value = Number(e.target.value);
+            if (Number.isInteger(value) && value >= 15 && value <= 1800) {
+              onChange({ ...settings, dayDurationSeconds: value });
+            }
+          }}
+        />
+      </label>
+    </div>
   );
 }
 

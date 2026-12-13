@@ -30,4 +30,18 @@ describe("actionSchema", () => {
     expect(() => actionSchema.parse({ type: "wolfVote", targetId: "" })).toThrow();
     expect(() => actionSchema.parse({ type: "vote", targetId: "" })).toThrow();
   });
+
+  it("applies default dayDurationSeconds and enforces bounds on setSettings", () => {
+    const parsed = actionSchema.parse({ type: "setSettings", settings: { endGameOnNeutralWin: false } });
+    expect(parsed).toEqual({
+      type: "setSettings",
+      settings: { endGameOnNeutralWin: false, dayDurationSeconds: 300 },
+    });
+    expect(() =>
+      actionSchema.parse({ type: "setSettings", settings: { endGameOnNeutralWin: true, dayDurationSeconds: 10 } }),
+    ).toThrow();
+    expect(() =>
+      actionSchema.parse({ type: "setSettings", settings: { endGameOnNeutralWin: true, dayDurationSeconds: 1801 } }),
+    ).toThrow();
+  });
 });

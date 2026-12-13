@@ -3,11 +3,15 @@ import {
   advanceIfTimedOut,
   canStartVote,
   createGame,
+  isDayTimedOut,
+  isHunterShotTimedOut,
   isNightStepTimedOut,
   isVoteTimedOut,
   transition,
   viewFor,
   EngineError,
+  DEFAULT_DAY_DURATION_SECONDS,
+  HUNTER_SHOT_TIMEOUT_MS,
   NIGHT_STEP_TIMEOUT_MS,
   VOTE_TIMEOUT_MS,
   WOLF_STEP_TIMEOUT_MS,
@@ -240,7 +244,7 @@ describe("several copies of a role", () => {
     // A shoots hunter B: the game stays paused so B can shoot.
     res = step(res.state, { type: "hunterAction", playerId: hunterA, targetId: hunterB });
     expect(res.state.phase).toBe("hunterShot");
-    expect(res.state.hunterShot).toEqual({ hunterIds: [hunterB], next: "day" });
+    expect(res.state.hunterShot).toMatchObject({ hunterIds: [hunterB], next: "day" });
     expect(() => step(res.state, { type: "hunterAction", playerId: hunterA, targetId: wolf })).toThrow(/dead hunter/);
 
     // B shoots a villager: now the day begins.
@@ -394,7 +398,7 @@ describe("hunter", () => {
     const res = playNight(s, hunter);
 
     expect(res.state.phase).toBe("hunterShot");
-    expect(res.state.hunterShot).toEqual({ hunterIds: [hunter], next: "day" });
+    expect(res.state.hunterShot).toMatchObject({ hunterIds: [hunter], next: "day" });
     expect(res.events.find((e) => e.type === "hunter_died")).toMatchObject({ hunterId: hunter });
 
     const villager = idOf(res.state, "villager");
@@ -426,7 +430,7 @@ describe("hunter", () => {
     s = everyoneVotes(s, hunter, wolf);
 
     expect(s.phase).toBe("hunterShot");
-    expect(s.hunterShot).toEqual({ hunterIds: [hunter], next: "night" });
+    expect(s.hunterShot).toMatchObject({ hunterIds: [hunter], next: "night" });
 
     const res = step(s, { type: "hunterAction", playerId: hunter, targetId: idOf(s, "villager") });
     expect(res.state.phase).toBe("night");
@@ -521,7 +525,11 @@ describe("neutral roles", () => {
   function startedNeutral(neutral: "hitman" | "jester" | "survivor", endGameOnNeutralWin = false): GameState {
     let s = createGame("ABCD", "p0", "Player0");
     for (let i = 1; i < 5; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
-    s = step(s, { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin } }).state;
+    s = step(s, {
+      type: "setSettings",
+      playerId: "p0",
+      settings: { endGameOnNeutralWin, dayDurationSeconds: DEFAULT_DAY_DURATION_SECONDS },
+    }).state;
     s = step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, villager: 3, [neutral]: 1 }) }).state;
     return step(s, { type: "start", playerId: "p0" }).state;
   }
@@ -537,23 +545,60 @@ describe("neutral roles", () => {
     it("lets only the host change them, only in the lobby, and keeps them between games", () => {
       let s = createGame("ABCD", "p0", "A");
       s = step(s, { type: "join", playerId: "p1", name: "B" }).state;
-      expect(viewFor(s, "p1").settings).toEqual({ endGameOnNeutralWin: false });
-      expect(() => step(s, { type: "setSettings", playerId: "p1", settings: { endGameOnNeutralWin: true } })).toThrow(/host/);
+      expect(viewFor(s, "p1").settings).toEqual({
+        endGameOnNeutralWin: false,
+        dayDurationSeconds: DEFAULT_DAY_DURATION_SECONDS,
+      });
+      expect(() =>
+        step(s, {
+          type: "setSettings",
+          playerId: "p1",
+          settings: { endGameOnNeutralWin: true, dayDurationSeconds: 300 },
+        }),
+      ).toThrow(/host/);
 
-      const res = step(s, { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: true } });
-      expect(viewFor(res.state, "p1").settings).toEqual({ endGameOnNeutralWin: true });
+      const res = step(s, {
+        type: "setSettings",
+        playerId: "p0",
+        settings: { endGameOnNeutralWin: true, dayDurationSeconds: 120 },
+      });
+      expect(viewFor(res.state, "p1").settings).toEqual({
+        endGameOnNeutralWin: true,
+        dayDurationSeconds: 120,
+      });
       expect(res.events.find((e) => e.type === "settings_updated")).toBeDefined();
-      expect(() => step(startedGame(4), { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: true } })).toThrow(/lobby/);
+      expect(() =>
+        step(startedGame(4), {
+          type: "setSettings",
+          playerId: "p0",
+          settings: { endGameOnNeutralWin: true, dayDurationSeconds: 120 },
+        }),
+      ).toThrow(/lobby/);
+      expect(() =>
+        step(s, {
+          type: "setSettings",
+          playerId: "p0",
+          settings: { endGameOnNeutralWin: false, dayDurationSeconds: 5 },
+        }),
+      ).toThrow(/Invalid settings/);
 
-      let ended = startedNeutral("jester", true);
+      let ended = createGame("ABCD", "p0", "P0");
+      for (let i = 1; i < 5; i++) ended = step(ended, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
+      ended = step(ended, {
+        type: "setSettings",
+        playerId: "p0",
+        settings: { endGameOnNeutralWin: true, dayDurationSeconds: 90 },
+      }).state;
+      ended = step(ended, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, villager: 3, jester: 1 }) }).state;
+      ended = step(ended, { type: "start", playerId: "p0" }).state;
       ended = nightKill(ended, idOf(ended, "villager"));
       ended = voteOut(ended, idOf(ended, "jester"));
       expect(ended.phase).toBe("ended");
 
       const back = step(ended, { type: "returnToLobby", playerId: "p0" }).state;
       expect(back.phase).toBe("lobby");
-      expect(back.settings).toEqual({ endGameOnNeutralWin: true });
-      expect(viewFor(back, "p1").settings).toEqual({ endGameOnNeutralWin: true });
+      expect(back.settings).toEqual({ endGameOnNeutralWin: true, dayDurationSeconds: 90 });
+      expect(viewFor(back, "p1").settings).toEqual({ endGameOnNeutralWin: true, dayDurationSeconds: 90 });
       expect(back.neutralWinners).toEqual([]);
       expect(back.hitmanTargets).toEqual({});
     });
@@ -775,7 +820,11 @@ describe("neutral roles", () => {
   it("resolves a voted-out Hunter's shot before ending on a Hitman win", () => {
     let s = createGame("ABCD", "p0", "Player0");
     for (let i = 1; i < 5; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
-    s = step(s, { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: true } }).state;
+    s = step(s, {
+      type: "setSettings",
+      playerId: "p0",
+      settings: { endGameOnNeutralWin: true, dayDurationSeconds: DEFAULT_DAY_DURATION_SECONDS },
+    }).state;
     s = step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, hunter: 1, villager: 2, hitman: 1 }) }).state;
     s = step(s, { type: "start", playerId: "p0" }).state;
 
@@ -790,7 +839,7 @@ describe("neutral roles", () => {
     expect(afterVote.neutralWinners).toEqual([hitman]);
     expect(afterVote.phase).toBe("hunterShot");
     expect(afterVote.winner).toBeNull();
-    expect(afterVote.hunterShot).toEqual({ hunterIds: [hunter], next: "night" });
+    expect(afterVote.hunterShot).toMatchObject({ hunterIds: [hunter], next: "night" });
 
     const neutralEnds = step(afterVote, { type: "hunterAction", playerId: hunter, targetId: wolf }).state;
     expect(neutralEnds.phase).toBe("ended");
@@ -991,7 +1040,7 @@ describe("guessers", () => {
     const paused = step(s, { type: "guess", playerId: det, targetId: hunter, role: "hunter" }).state;
     expect(paused.players.find((p) => p.id === hunter)!.alive).toBe(false);
     expect(paused.phase).toBe("hunterShot");
-    expect(paused.hunterShot).toEqual({ hunterIds: [hunter], next: "day" });
+    expect(paused.hunterShot).toMatchObject({ hunterIds: [hunter], next: "day" });
     expect(paused.winner).toBeNull();
     expect(viewFor(paused, det).myGuesses).toBe(0);
 
@@ -1639,7 +1688,7 @@ describe("arsonist", () => {
     expect(afterIgnite.state.doused).toEqual([]);
     expect(afterIgnite.state.phase).toBe("hunterShot");
     expect(afterIgnite.state.winner).toBeNull();
-    expect(afterIgnite.state.hunterShot).toEqual({ hunterIds: [h0, h1], next: "day" });
+    expect(afterIgnite.state.hunterShot).toMatchObject({ hunterIds: [h0, h1], next: "day" });
     expect(afterIgnite.events.find((e) => e.type === "ignite_result")).toEqual({
       type: "ignite_result",
       to: "all",
@@ -1652,7 +1701,7 @@ describe("arsonist", () => {
     const afterFirstShot = step(afterIgnite.state, { type: "hunterAction", playerId: h0, targetId: wolf }).state;
     expect(afterFirstShot.phase).toBe("hunterShot");
     expect(afterFirstShot.winner).toBeNull();
-    expect(afterFirstShot.hunterShot).toEqual({ hunterIds: [h1], next: "day" });
+    expect(afterFirstShot.hunterShot).toMatchObject({ hunterIds: [h1], next: "day" });
 
     const goodWins = step(afterFirstShot, { type: "hunterAction", playerId: h1, targetId: arso }).state;
     expect(goodWins.phase).toBe("ended");
@@ -2144,6 +2193,34 @@ describe("startVote majority and canStartVote", () => {
     expect(afterShot.state.phase).toBe("vote");
     expect(afterShot.events.some((e) => e.type === "vote_started")).toBe(true);
   });
+
+  it("recounts when 4 living players have 2 start-vote votes and a non-voter dies leaving 3 living", () => {
+    // 5 players: wolf, arsonist, 3 villagers -> Night 1: wolf kills v0, Arsonist douses v1 -> 4 living on Day 1 (need 3)
+    let s = startedWith(5, full({ werewolf: 1, arsonist: 1, villager: 3 }));
+    const wolf = idOf(s, "werewolf");
+    const arso = idOf(s, "arsonist");
+    const v0 = idOf(s, "villager", 0);
+    const v1 = idOf(s, "villager", 1);
+    const v2 = idOf(s, "villager", 2);
+
+    s = step(s, { type: "wolfVote", playerId: wolf, targetId: v0 }).state;
+    s = step(s, { type: "douse", playerId: arso, targetId: v1 }).state;
+    expect(s.phase).toBe("day");
+    expect(s.players.filter((p) => p.alive)).toHaveLength(4);
+    expect(viewFor(s, arso).startVoteNeeded).toBe(3);
+
+    // 2 living players cast start-vote votes -> 2/3, still day (with 3 living, a 2nd vote already opens voting since need = 2)
+    s = step(s, { type: "startVote", playerId: wolf }).state;
+    s = step(s, { type: "startVote", playerId: v2 }).state;
+    expect(s.phase).toBe("day");
+    expect(viewFor(s, arso).startVoteCount).toBe(2);
+
+    // Non-voter v1 is ignited and dies -> 3 living players remain (strict majority drops to 2) -> voting starts immediately!
+    const res = step(s, { type: "ignite", playerId: arso });
+    expect(res.state.players.filter((p) => p.alive)).toHaveLength(3);
+    expect(res.state.phase).toBe("vote");
+    expect(res.events.some((e) => e.type === "vote_started")).toBe(true);
+  });
 });
 
 describe("viewFor", () => {
@@ -2292,5 +2369,224 @@ describe("legacy state compatibility", () => {
     expect(ended.phase).toBe("ended");
     const back = step(ended, { type: "returnToLobby", playerId: "p0" }).state;
     expect(back.doused).toEqual([]);
+  });
+
+  it("loads a legacy Redis room missing dayStartedAt, dayPausedAt, shotStartedAt, and dayDurationSeconds", () => {
+    const base = startedWith(5, full({ werewolf: 1, hunter: 1, villager: 3 }));
+    const wolf = idOf(base, "werewolf");
+    const hunter = idOf(base, "hunter");
+    const v0 = idOf(base, "villager", 0);
+
+    // Legacy room in day phase without dayStartedAt / dayPausedAt / settings.dayDurationSeconds
+    const day = step(base, { type: "wolfVote", playerId: wolf, targetId: v0 }).state;
+    const legacyDay = structuredClone(day) as unknown as Record<string, unknown>;
+    delete legacyDay.dayStartedAt;
+    delete legacyDay.dayPausedAt;
+    delete (legacyDay.settings as Record<string, unknown>).dayDurationSeconds;
+    expect(isDayTimedOut(legacyDay as unknown as GameState, 9_999_999)).toBe(false);
+    expect(advanceIfTimedOut(legacyDay as unknown as GameState, 9_999_999, rng)).toBeNull();
+    expect(viewFor(legacyDay as unknown as GameState, wolf).settings.dayDurationSeconds).toBe(
+      DEFAULT_DAY_DURATION_SECONDS,
+    );
+
+    // Legacy room in hunterShot phase without shotStartedAt
+    const paused = step(base, { type: "wolfVote", playerId: wolf, targetId: hunter }).state;
+    const legacyHunter = structuredClone(paused) as unknown as Record<string, unknown>;
+    delete legacyHunter.dayStartedAt;
+    delete legacyHunter.dayPausedAt;
+    delete (legacyHunter.hunterShot as Record<string, unknown>).shotStartedAt;
+    expect(isHunterShotTimedOut(legacyHunter as unknown as GameState, 9_999_999)).toBe(false);
+    expect(advanceIfTimedOut(legacyHunter as unknown as GameState, 9_999_999, rng)).toBeNull();
+
+    const afterShot = step(legacyHunter as unknown as GameState, {
+      type: "hunterAction",
+      playerId: hunter,
+      targetId: v0,
+    }).state;
+    expect(afterShot.phase).toBe("day");
+    expect(typeof afterShot.dayStartedAt).toBe("number");
+  });
+});
+
+describe("hunterShot and day discussion timeouts", () => {
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ ...NO_ROLES, ...c });
+
+  it("skips a single AFK Hunter after HUNTER_SHOT_TIMEOUT_MS without shooting", () => {
+    const t0 = 10_000;
+    const s = startedWith(5, full({ werewolf: 1, hunter: 1, villager: 3 }));
+    const wolf = idOf(s, "werewolf");
+    const hunter = idOf(s, "hunter");
+
+    const paused = transition(s, { type: "wolfVote", playerId: wolf, targetId: hunter }, rng, t0).state;
+    expect(paused.phase).toBe("hunterShot");
+    expect(paused.hunterShot).toEqual({ hunterIds: [hunter], next: "day", shotStartedAt: t0 });
+    expect(isHunterShotTimedOut(paused, t0 + HUNTER_SHOT_TIMEOUT_MS - 1)).toBe(false);
+    expect(advanceIfTimedOut(paused, t0 + HUNTER_SHOT_TIMEOUT_MS - 1, rng)).toBeNull();
+
+    const timedOut = advanceIfTimedOut(paused, t0 + HUNTER_SHOT_TIMEOUT_MS, rng)!;
+    expect(timedOut).not.toBeNull();
+    expect(timedOut.state.phase).toBe("day");
+    expect(timedOut.state.hunterShot).toBeNull();
+    expect(timedOut.state.dayStartedAt).toBe(t0 + HUNTER_SHOT_TIMEOUT_MS);
+    expect(timedOut.events.some((e) => e.type === "hunter_shot")).toBe(false);
+    expect(timedOut.state.players.filter((p) => p.alive)).toHaveLength(4);
+  });
+
+  it("skips an AFK first Hunter in a 2-Hunter queue and gives the second Hunter a fresh 45s", () => {
+    const t0 = 50_000;
+    let s = startedWith(6, full({ arsonist: 1, werewolf: 1, hunter: 2, villager: 2 }));
+    const wolf = idOf(s, "werewolf");
+    const arso = idOf(s, "arsonist");
+    const h0 = idOf(s, "hunter", 0);
+    const h1 = idOf(s, "hunter", 1);
+
+    // Night 1: wolf skips, arso douses h0
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: null }, rng, t0).state;
+    s = transition(s, { type: "douse", playerId: arso, targetId: h0 }, rng, t0).state;
+    // Day 1 -> skip vote -> Night 2 -> Day 2
+    s = openVote(s);
+    for (const p of s.players.filter((x) => x.alive)) {
+      s = transition(s, { type: "vote", playerId: p.id, targetId: null }, rng, t0).state;
+    }
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: null }, rng, t0).state;
+    // Night 3: wolf skips, arso douses h1
+    s = openVote(s);
+    for (const p of s.players.filter((x) => x.alive)) {
+      s = transition(s, { type: "vote", playerId: p.id, targetId: null }, rng, t0).state;
+    }
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: null }, rng, t0).state;
+    s = transition(s, { type: "douse", playerId: arso, targetId: h1 }, rng, t0).state;
+
+    // Day 3: Arsonist ignites both Hunters -> hunterShot queue [h0, h1]
+    const tIgnite = t0 + 5_000;
+    const paused = transition(s, { type: "ignite", playerId: arso }, rng, tIgnite).state;
+    expect(paused.phase).toBe("hunterShot");
+    expect(paused.hunterShot).toEqual({ hunterIds: [h0, h1], next: "day", shotStartedAt: tIgnite });
+
+    // After 45s, h0 is AFK -> skipped without shooting; h1 gets a fresh 45s from tSecond
+    const tSecond = tIgnite + HUNTER_SHOT_TIMEOUT_MS;
+    const afterFirstTimeout = advanceIfTimedOut(paused, tSecond, rng)!;
+    expect(afterFirstTimeout.state.phase).toBe("hunterShot");
+    expect(afterFirstTimeout.state.hunterShot).toEqual({
+      hunterIds: [h1],
+      next: "day",
+      shotStartedAt: tSecond,
+    });
+    expect(afterFirstTimeout.events.some((e) => e.type === "hunter_shot")).toBe(false);
+    expect(viewFor(afterFirstTimeout.state, arso).hunterShot).toEqual({ hunterId: h1 });
+
+    // At tSecond + 44_999, h1 STILL has time left and is not skipped
+    expect(advanceIfTimedOut(afterFirstTimeout.state, tSecond + HUNTER_SHOT_TIMEOUT_MS - 1, rng)).toBeNull();
+
+    // Branch A: h1 takes their shot in time -> returns to day
+    const shotRes = transition(
+      afterFirstTimeout.state,
+      { type: "hunterAction", playerId: h1, targetId: idOf(afterFirstTimeout.state, "villager") },
+      rng,
+      tSecond + 10_000,
+    ).state;
+    expect(shotRes.phase).toBe("day");
+    expect(shotRes.hunterShot).toBeNull();
+
+    // Branch B: h1 is also AFK at tSecond + 45_000 -> skipped and game returns to day
+    const bothTimedOut = advanceIfTimedOut(
+      afterFirstTimeout.state,
+      tSecond + HUNTER_SHOT_TIMEOUT_MS,
+      rng,
+    )!;
+    expect(bothTimedOut.state.phase).toBe("day");
+    expect(bothTimedOut.state.hunterShot).toBeNull();
+    expect(bothTimedOut.state.players.filter((p) => p.alive)).toHaveLength(4);
+  });
+
+  it("auto-starts voting when dayDurationSeconds expires and does not reset on startVote retract", () => {
+    let s = createGame("ABCD", "p0", "P0");
+    for (let i = 1; i < 5; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
+    s = step(s, { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: false, dayDurationSeconds: 60 } })
+      .state;
+    s = step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, villager: 4 }) }).state;
+    s = step(s, { type: "start", playerId: "p0" }).state;
+
+    const tDayStart = 100_000;
+    const day = transition(
+      s,
+      { type: "wolfVote", playerId: idOf(s, "werewolf"), targetId: idOf(s, "villager", 0) },
+      rng,
+      tDayStart,
+    ).state;
+    expect(day.phase).toBe("day");
+    expect(day.dayStartedAt).toBe(tDayStart);
+
+    // Vote to start voting then retract midway -> dayStartedAt must NOT reset
+    const v1 = day.players.find((p) => p.alive)!.id;
+    const afterVote = transition(day, { type: "startVote", playerId: v1 }, rng, tDayStart + 20_000).state;
+    const afterRetract = transition(
+      afterVote,
+      { type: "startVote", playerId: v1, retract: true },
+      rng,
+      tDayStart + 30_000,
+    ).state;
+    expect(afterRetract.dayStartedAt).toBe(tDayStart);
+    expect(isDayTimedOut(afterRetract, tDayStart + 59_999)).toBe(false);
+    expect(advanceIfTimedOut(afterRetract, tDayStart + 59_999, rng)).toBeNull();
+
+    const expired = advanceIfTimedOut(afterRetract, tDayStart + 60_000, rng)!;
+    expect(expired.state.phase).toBe("vote");
+    expect(expired.state.dayStartedAt).toBeNull();
+    expect(expired.events.some((e) => e.type === "vote_started")).toBe(true);
+  });
+
+  it("pauses day timer during hunterShot and excludes pause duration from elapsed time", () => {
+    let s = createGame("ABCD", "p0", "P0");
+    for (let i = 1; i < 7; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
+    s = step(s, { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: false, dayDurationSeconds: 60 } })
+      .state;
+    s = step(
+      s,
+      { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, detective: 1, hunter: 1, villager: 4 }) },
+    ).state;
+    s = step(s, { type: "start", playerId: "p0" }).state;
+
+    const wolf = idOf(s, "werewolf");
+    const det = idOf(s, "detective");
+    const hunter = idOf(s, "hunter");
+
+    // Advance to Day 2 so Detective has 1 guess (starts at tDay = 1_000_000)
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: idOf(s, "villager", 0) }, rng, 900_000).state;
+    s = openVote(s);
+    for (const p of s.players.filter((x) => x.alive)) {
+      s = transition(s, { type: "vote", playerId: p.id, targetId: null }, rng, 900_000).state;
+    }
+    const tDay = 1_000_000;
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: idOf(s, "villager", 0) }, rng, tDay).state;
+    expect(s.phase).toBe("day");
+    expect(s.round).toBe(2);
+    expect(s.dayStartedAt).toBe(tDay);
+
+    // 25s into Day 2 (35s left), Detective guesses Hunter -> enters hunterShot pause
+    const tPause = tDay + 25_000;
+    const paused = transition(s, { type: "guess", playerId: det, targetId: hunter, role: "hunter" }, rng, tPause).state;
+    expect(paused.phase).toBe("hunterShot");
+    expect(paused.dayPausedAt).toBe(tPause);
+    // Even if 100s pass conceptually, isDayTimedOut stays false while paused in hunterShot
+    expect(isDayTimedOut(paused, tDay + 120_000)).toBe(false);
+
+    // 30s spent in hunterShot -> Hunter shoots villager at tResume = tPause + 30_000
+    const tResume = tPause + 30_000;
+    const resumed = transition(
+      paused,
+      { type: "hunterAction", playerId: hunter, targetId: idOf(paused, "villager") },
+      rng,
+      tResume,
+    ).state;
+    expect(resumed.phase).toBe("day");
+    expect(resumed.dayPausedAt).toBeNull();
+    // Elapsed before pause was 25s -> 35s still remaining from tResume (so expires at tResume + 35_000 = tDay + 90_000)
+    expect(isDayTimedOut(resumed, tResume + 34_999)).toBe(false);
+    expect(advanceIfTimedOut(resumed, tResume + 34_999, rng)).toBeNull();
+
+    const expired = advanceIfTimedOut(resumed, tResume + 35_000, rng)!;
+    expect(expired.state.phase).toBe("vote");
+    expect(expired.events.some((e) => e.type === "vote_started")).toBe(true);
   });
 });

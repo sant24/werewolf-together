@@ -19,6 +19,10 @@ PHASES
   30s (treated as skipping dousing, no douse banked). Timeouts emit no
   public step events.
 - day (discussion): guesses and ignite allowed.
+  - Day duration: host lobby setting `dayDurationSeconds` (default 300s).
+    When time expires, voting starts automatically. Pauses during
+    `hunter_shot` (pause time does not count toward elapsed time), and does
+    not reset when start-vote votes are retracted.
   - Vote to start voting: a strict majority of living players must agree
     to start voting, and each player can retract their vote. Resets every
     day, dead players don't count, and cannot be used during a Hunter
@@ -33,7 +37,9 @@ PHASES
     resolve using the votes cast so far; if none or tied with skip,
     nobody is voted out and go to night).
 - hunter_shot (sub-phase): pauses the current phase and the game
-  returns to it after the shot (timer paused too)
+  returns to it after the shot (timer paused too).
+  - Timeout: 45s per queued Hunter. A timed-out Hunter does not shoot, and
+    the next queued Hunter (if any) gets a fresh 45s.
 
 CATEGORIES: Good, Evil, Neutral Killer, Neutral
 

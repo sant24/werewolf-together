@@ -34,7 +34,13 @@ const roleSchema = z.enum(ROLES as [Role, ...Role[]]);
  */
 export const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("setRoles"), config: roleConfigSchema.nullable() }),
-  z.object({ type: z.literal("setSettings"), settings: z.object({ endGameOnNeutralWin: z.boolean() }) }),
+  z.object({
+    type: z.literal("setSettings"),
+    settings: z.object({
+      endGameOnNeutralWin: z.boolean(),
+      dayDurationSeconds: z.number().int().min(15).max(1800).default(300),
+    }),
+  }),
   z.object({ type: z.literal("start") }),
   z.object({ type: z.literal("returnToLobby") }),
   z.object({ type: z.literal("leave") }),

@@ -43,6 +43,10 @@ export const MAX_PLAYERS = 20;
 export const WOLF_STEP_TIMEOUT_MS = 60_000;
 export const NIGHT_STEP_TIMEOUT_MS = 30_000;
 export const VOTE_TIMEOUT_MS = 60_000;
+export const HUNTER_SHOT_TIMEOUT_MS = 45_000;
+export const DEFAULT_DAY_DURATION_SECONDS = 300;
+export const MIN_DAY_DURATION_SECONDS = 15;
+export const MAX_DAY_DURATION_SECONDS = 1800;
 const SKIP_VOTE = "skip";
 const MAX_NAME_LENGTH = 20;
 
@@ -65,9 +69,11 @@ export function createGame(code: string, hostId: string, hostName: string): Game
     votes: {},
     startVoteVotes: [],
     voteStartedAt: null,
+    dayStartedAt: null,
+    dayPausedAt: null,
     hunterShot: null,
     roleConfig: null,
-    settings: { endGameOnNeutralWin: false },
+    settings: { endGameOnNeutralWin: false, dayDurationSeconds: DEFAULT_DAY_DURATION_SECONDS },
     hitmanTargets: {},
     neutralWinners: [],
     doused: [],
@@ -84,6 +90,15 @@ export function normalizeState(raw: GameState): GameState {
   const roleConfig = raw.roleConfig
     ? (Object.fromEntries(ROLES.map((role) => [role, raw.roleConfig?.[role] ?? 0])) as RoleConfig)
     : null;
+  const finiteNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const rawDuration = raw.settings?.dayDurationSeconds;
+  const dayDurationSeconds =
+    typeof rawDuration === "number" &&
+    Number.isInteger(rawDuration) &&
+    rawDuration >= MIN_DAY_DURATION_SECONDS &&
+    rawDuration <= MAX_DAY_DURATION_SECONDS
+      ? rawDuration
+      : DEFAULT_DAY_DURATION_SECONDS;
   return {
     ...raw,
     nightState: {
@@ -92,19 +107,24 @@ export function normalizeState(raw: GameState): GameState {
       wolfTied: !!raw.nightState?.wolfTied,
       seerTargets: raw.nightState?.seerTargets ?? {},
       arsonistTargets: raw.nightState?.arsonistTargets ?? {},
-      stepStartedAt:
-        typeof raw.nightState?.stepStartedAt === "number" && Number.isFinite(raw.nightState.stepStartedAt)
-          ? raw.nightState.stepStartedAt
-          : null,
+      stepStartedAt: finiteNum(raw.nightState?.stepStartedAt),
     },
     votes: raw.votes ?? {},
     startVoteVotes: Array.isArray(raw.startVoteVotes) ? raw.startVoteVotes : [],
-    voteStartedAt:
-      typeof raw.voteStartedAt === "number" && Number.isFinite(raw.voteStartedAt) ? raw.voteStartedAt : null,
-    hunterShot: raw.hunterShot ?? null,
+    voteStartedAt: finiteNum(raw.voteStartedAt),
+    dayStartedAt: finiteNum(raw.dayStartedAt),
+    dayPausedAt: finiteNum(raw.dayPausedAt),
+    hunterShot: raw.hunterShot
+      ? {
+          hunterIds: Array.isArray(raw.hunterShot.hunterIds) ? raw.hunterShot.hunterIds : [],
+          next: raw.hunterShot.next === "night" ? "night" : "day",
+          shotStartedAt: finiteNum(raw.hunterShot.shotStartedAt),
+        }
+      : null,
     roleConfig,
     settings: {
       endGameOnNeutralWin: raw.settings?.endGameOnNeutralWin ?? false,
+      dayDurationSeconds,
     },
     hitmanTargets: raw.hitmanTargets ?? {},
     neutralWinners: raw.neutralWinners ?? [],
@@ -206,13 +226,38 @@ export function isVoteTimedOut(state: GameState, now: number = Date.now()): bool
   return now - startedAt >= VOTE_TIMEOUT_MS;
 }
 
-/** True when the current night step or voting phase has exceeded its timeout. */
+/** True when the current hunter shot has exceeded HUNTER_SHOT_TIMEOUT_MS. */
+export function isHunterShotTimedOut(state: GameState, now: number = Date.now()): boolean {
+  if (state.phase !== "hunterShot") return false;
+  const startedAt = state.hunterShot?.shotStartedAt;
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return false;
+  return now - startedAt >= HUNTER_SHOT_TIMEOUT_MS;
+}
+
+/** True when day discussion has exceeded settings.dayDurationSeconds (while not paused). */
+export function isDayTimedOut(state: GameState, now: number = Date.now()): boolean {
+  if (state.phase !== "day") return false;
+  if (typeof state.dayPausedAt === "number" && Number.isFinite(state.dayPausedAt)) return false;
+  const startedAt = state.dayStartedAt;
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return false;
+  const durationSeconds = state.settings?.dayDurationSeconds ?? DEFAULT_DAY_DURATION_SECONDS;
+  return now - startedAt >= durationSeconds * 1000;
+}
+
+/** True when the current night step, day discussion, voting phase, or hunter shot has exceeded its timeout. */
 export function isTimedOut(state: GameState, now: number = Date.now()): boolean {
-  return isNightStepTimedOut(state, now) || isVoteTimedOut(state, now);
+  return (
+    isNightStepTimedOut(state, now) ||
+    isDayTimedOut(state, now) ||
+    isVoteTimedOut(state, now) ||
+    isHunterShotTimedOut(state, now)
+  );
 }
 
 /**
- * If the current night step or voting phase has exceeded its timeout, advances the game:
+ * If the current phase timeout has expired, advances the game:
+ * - Hunter shot timeout: skips the AFK hunter and either starts a fresh 45s for the next hunter or proceeds.
+ * - Day timeout: starts voting automatically.
  * - Wolf step timeout: resolves using votes already cast (unique top target killed; tie/no kill/empty -> no kill).
  * - Seer/Arsonist timeout: treated as skipping without emitting public step events.
  * - Vote timeout: resolves using ballots cast so far.
@@ -224,6 +269,23 @@ export function advanceIfTimedOut(
 ): TransitionResult | null {
   const next = normalizeState(structuredClone(state));
   const events: GameEvent[] = [];
+
+  if (isHunterShotTimedOut(next, now) && next.hunterShot) {
+    const pending = next.hunterShot;
+    pending.hunterIds.shift();
+    if (pending.hunterIds.length > 0 && next.players.some((p) => p.alive)) {
+      pending.shotStartedAt = now;
+      return { state: next, events };
+    }
+    next.hunterShot = null;
+    proceed(next, events, pending.next, rng, now);
+    return { state: next, events };
+  }
+
+  if (isDayTimedOut(next, now)) {
+    openVotingPhase(next, events, now);
+    return { state: next, events };
+  }
 
   if (isVoteTimedOut(next, now)) {
     resolveVote(next, events, rng, now);
@@ -304,6 +366,8 @@ function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]
   s.votes = {};
   s.startVoteVotes = [];
   s.voteStartedAt = null;
+  s.dayStartedAt = null;
+  s.dayPausedAt = null;
   s.hunterShot = null;
   s.nightState = emptyNight();
   for (const p of s.players) {
@@ -316,9 +380,19 @@ function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]
 function setSettings(s: GameState, a: OF<"setSettings">, events: GameEvent[]) {
   if (s.phase !== "lobby") fail("Settings can only be changed in the lobby");
   if (a.playerId !== s.hostId) fail("Only the host can change the settings");
-  if (typeof a.settings.endGameOnNeutralWin !== "boolean") fail("Invalid settings");
+  if (
+    typeof a.settings.endGameOnNeutralWin !== "boolean" ||
+    !Number.isInteger(a.settings.dayDurationSeconds) ||
+    a.settings.dayDurationSeconds < MIN_DAY_DURATION_SECONDS ||
+    a.settings.dayDurationSeconds > MAX_DAY_DURATION_SECONDS
+  ) {
+    fail("Invalid settings");
+  }
 
-  const settings: GameSettings = { endGameOnNeutralWin: a.settings.endGameOnNeutralWin };
+  const settings: GameSettings = {
+    endGameOnNeutralWin: a.settings.endGameOnNeutralWin,
+    dayDurationSeconds: a.settings.dayDurationSeconds,
+  };
   s.settings = settings;
   events.push({ type: "settings_updated", to: "all", settings });
 }
@@ -360,6 +434,8 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng, now:
   s.winners = [];
   s.startVoteVotes = [];
   s.voteStartedAt = null;
+  s.dayStartedAt = null;
+  s.dayPausedAt = null;
 
   const roles = shuffle(buildRoles(config), rng);
   s.players.forEach((p, i) => {
@@ -393,6 +469,8 @@ function beginNight(s: GameState, events: GameEvent[], rng: Rng, now: number) {
   s.votes = {};
   s.startVoteVotes = [];
   s.voteStartedAt = null;
+  s.dayStartedAt = null;
+  s.dayPausedAt = null;
   events.push({ type: "night_started", to: "all", round: s.round });
   advanceNight(s, events, rng, true, now); // open the first turn (skipping roles nobody plays)
 }
@@ -548,8 +626,11 @@ function afterDeaths(
 
   if (hunterIds.length > 0 && s.players.some((p) => p.alive)) {
     // No win check yet: the hunter shots can still change the outcome.
+    if (s.phase === "day" && s.dayStartedAt !== null && s.dayPausedAt === null) {
+      s.dayPausedAt = now;
+    }
     s.phase = "hunterShot";
-    s.hunterShot = { hunterIds, next };
+    s.hunterShot = { hunterIds, next, shotStartedAt: now };
     for (const hunterId of hunterIds) events.push({ type: "hunter_died", to: "all", hunterId });
     return;
   }
@@ -579,13 +660,16 @@ function openVotingPhase(s: GameState, events: GameEvent[], now: number) {
   s.votes = {};
   s.startVoteVotes = [];
   s.voteStartedAt = now;
+  s.dayStartedAt = null;
+  s.dayPausedAt = null;
   events.push({ type: "vote_started", to: "all" });
 }
 
 /**
- * Enters day discussion. On a new round, grants Detectives a guess (even rounds) and clears
- * startVoteVotes. When returning to the same day after a daytime death, re-checks if remaining
- * start-vote ballots now reach strict majority.
+ * Enters day discussion. On a new round, starts the day timer, grants Detectives a guess (even
+ * rounds), and clears startVoteVotes. When returning to the same day after a daytime death, resumes
+ * any hunterShot pause without resetting elapsed time and re-checks if remaining start-vote ballots
+ * now reach strict majority.
  */
 function beginDay(s: GameState, events: GameEvent[], now: number) {
   s.phase = "day";
@@ -594,6 +678,8 @@ function beginDay(s: GameState, events: GameEvent[], now: number) {
   const granted = s.dayGrantRound ?? 0;
   if (granted < s.round) {
     s.dayGrantRound = s.round;
+    s.dayStartedAt = now;
+    s.dayPausedAt = null;
     s.startVoteVotes = [];
     if (s.round % 2 === 0) {
       for (const p of alive(s, "detective")) {
@@ -601,6 +687,12 @@ function beginDay(s: GameState, events: GameEvent[], now: number) {
       }
     }
     return;
+  }
+
+  if (s.dayPausedAt !== null) {
+    const pausedMs = Math.max(0, now - s.dayPausedAt);
+    if (s.dayStartedAt !== null) s.dayStartedAt += pausedMs;
+    s.dayPausedAt = null;
   }
 
   const votes = pruneStartVotes(s);
@@ -635,7 +727,10 @@ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], r
     pending.hunterIds.push(target.id);
     events.push({ type: "hunter_died", to: "all", hunterId: target.id });
   }
-  if (pending.hunterIds.length > 0 && s.players.some((p) => p.alive)) return; // the next dead hunter shoots
+  if (pending.hunterIds.length > 0 && s.players.some((p) => p.alive)) {
+    pending.shotStartedAt = now; // the next dead hunter gets a fresh 45s
+    return;
+  }
 
   s.hunterShot = null;
   proceed(s, events, pending.next, rng, now);
@@ -765,6 +860,8 @@ function checkWin(s: GameState, events: GameEvent[]): boolean {
   s.winner = winner;
   s.winners = winnersFor(s, winner);
   s.voteStartedAt = null;
+  s.dayStartedAt = null;
+  s.dayPausedAt = null;
   s.startVoteVotes = [];
 
   const roles: Record<string, Role> = {};
@@ -822,7 +919,7 @@ export function viewFor(state: GameState, viewerId: string): PlayerView {
     hasActed,
     myNightTurn,
     roleConfig: s.roleConfig ?? null,
-    settings: s.settings ?? { endGameOnNeutralWin: false },
+    settings: s.settings ?? { endGameOnNeutralWin: false, dayDurationSeconds: DEFAULT_DAY_DURATION_SECONDS },
     myTargetId: (me?.role === "hitman" ? s.hitmanTargets?.[me.id] : undefined) ?? null,
     myGoalDone: !!me && (s.neutralWinners ?? []).includes(me.id),
     myGuesses: me?.alive ? (s.guesses?.[me.id] ?? 0) : 0,

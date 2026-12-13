@@ -26,6 +26,8 @@ export type DeathCause = "night" | "vote" | "hunter" | "guess" | "ignite";
 export interface GameSettings {
   /** End the game as soon as a Jester or Hitman completes their goal. */
   endGameOnNeutralWin: boolean;
+  /** Length of the day discussion phase in seconds before voting starts automatically. */
+  dayDurationSeconds: number;
 }
 
 /** What a role hook can read and change. Hooks mutate `s` and add to `events`. */
@@ -99,6 +101,8 @@ export interface HunterShotState {
   hunterIds: string[];
   /** Where the game continues once every shot has been taken. */
   next: "day" | "night";
+  /** Unix ms timestamp when the current hunter's 45s shot timer opened (null on legacy states). */
+  shotStartedAt: number | null;
 }
 
 /** The full, authoritative state. Lives on the server (Redis) only. Never send it to clients. */
@@ -112,6 +116,8 @@ export interface GameState {
   votes: Record<string, string | null>; // voter id -> target id, or null for skip
   startVoteVotes: string[]; // living player ids currently voting to start voting
   voteStartedAt: number | null; // Unix ms timestamp when voting began (null outside vote)
+  dayStartedAt: number | null; // Unix ms timestamp when day began (shifted forward on hunterShot pause)
+  dayPausedAt: number | null; // Unix ms timestamp when day discussion paused for hunterShot
   hunterShot: HunterShotState | null;
   roleConfig: RoleConfig | null; // null = automatic
   settings: GameSettings;

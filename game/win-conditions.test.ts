@@ -76,12 +76,12 @@ describe("neutral wins", () => {
   it("end the game only when the host chose so", () => {
     const base = gameWith([["werewolf", true], ["villager", true], ["villager", true], ["jester", false]]);
     expect(findWinner({ ...base, neutralWinners: ["p3"] })).toBeNull();
-    expect(findWinner({ ...base, neutralWinners: ["p3"], settings: { endGameOnNeutralWin: true } })).toBe("neutral");
-    expect(findWinner({ ...base, neutralWinners: [], settings: { endGameOnNeutralWin: true } })).toBeNull();
+    expect(findWinner({ ...base, neutralWinners: ["p3"], settings: { endGameOnNeutralWin: true, dayDurationSeconds: 300 } })).toBe("neutral");
+    expect(findWinner({ ...base, neutralWinners: [], settings: { endGameOnNeutralWin: true, dayDurationSeconds: 300 } })).toBeNull();
   });
 
   it("are checked after evil but before good", () => {
-    const settings = { endGameOnNeutralWin: true };
+    const settings = { endGameOnNeutralWin: true, dayDurationSeconds: 300 };
     const evilLeads = gameWith([["werewolf", true], ["villager", true], ["jester", false]]);
     expect(findWinner({ ...evilLeads, neutralWinners: ["p2"], settings })).toBe("evil");
 
