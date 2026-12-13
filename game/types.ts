@@ -1,4 +1,13 @@
-export type Role = "villager" | "werewolf" | "seer" | "hunter" | "jester" | "hitman" | "survivor";
+export type Role =
+  | "villager"
+  | "werewolf"
+  | "seer"
+  | "hunter"
+  | "detective"
+  | "stalker"
+  | "jester"
+  | "hitman"
+  | "survivor";
 export type Phase = "lobby" | "night" | "day" | "vote" | "hunterShot" | "ended";
 /**
  * Who a game can end for. "good" and "evil" are the teams; "neutral" means a neutral player
@@ -9,7 +18,7 @@ export type Team = "good" | "evil" | "neutral";
 export type Rng = () => number;
 
 /** How a player died. Role hooks use this (the Jester only wins if the cause is "vote"). */
-export type DeathCause = "night" | "vote" | "hunter";
+export type DeathCause = "night" | "vote" | "hunter" | "guess";
 
 /** Host settings that are not role counts. */
 export interface GameSettings {
@@ -48,6 +57,10 @@ export interface RoleDefinition {
   night?: NightAbility;
   /** When a player of this role dies they shoot one other player (the hunter). */
   shootsOnDeath?: boolean;
+  /** True for roles that act together during the nightly wolf kill and know each other. */
+  joinsWolfKill?: boolean;
+  /** True for roles that can guess another player's role during the day. */
+  canGuess?: boolean;
   /** Runs once when the game starts, after roles are dealt (the Hitman picks targets here). */
   onGameStart?(ctx: HookContext): void;
   /** Runs whenever anyone dies. The hook decides if the death matters to this role. */
@@ -96,6 +109,9 @@ export interface GameState {
   settings: GameSettings;
   hitmanTargets: Record<string, string>; // Hitman id -> the player they must get voted out
   neutralWinners: string[]; // Jester/Hitman players who have completed their goal
+  guesses: Record<string, number>; // player id -> banked guesses (uncapped)
+  evilKills: number; // successful nightly wolf-pack kills (every 2 grants Stalkers +1 guess)
+  dayGrantRound: number; // highest round whose Detective day-grant check already ran
   winner: Team | null; // null until the game has ended
   winners: string[]; // ids of every player on the winning side, set when the game ends
 }
@@ -110,6 +126,7 @@ export type Action =
   | { type: "wolfVote"; playerId: string; targetId: string }
   | { type: "seerAction"; playerId: string; targetId: string }
   | { type: "hunterAction"; playerId: string; targetId: string } // the dead hunter's shot
+  | { type: "guess"; playerId: string; targetId: string; role: Role }
   | { type: "startVote"; playerId: string }
   | { type: "vote"; playerId: string; targetId: string };
 
@@ -134,6 +151,7 @@ export type GameEvent =
   | { type: "night_result"; to: "all"; killedId: string | null }
   | { type: "hunter_died"; to: "all"; hunterId: string }
   | { type: "hunter_shot"; to: "all"; hunterId: string; targetId: string }
+  | { type: "guess_result"; to: "all"; guesserId: string; targetId: string; guessedRole: Role; correct: boolean }
   | { type: "vote_started"; to: "all" }
   | {
       type: "vote_result";
@@ -165,6 +183,8 @@ export interface PlayerView {
   myTargetId: string | null;
   /** True once I have completed my own goal (Jester voted out, Hitman's target voted out). */
   myGoalDone: boolean;
+  /** How many banked guesses I have right now. */
+  myGuesses: number;
   /** Set during the "hunterShot" phase so the UI knows whose shot it is. */
   hunterShot: { hunterId: string } | null;
 }

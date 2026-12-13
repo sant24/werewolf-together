@@ -26,6 +26,7 @@ const roleConfigSchema = z.object(
 );
 
 const targetId = z.string().min(1, "Target is required").max(40, "Invalid target");
+const roleSchema = z.enum(ROLES as [Role, ...Role[]]);
 
 /**
  * What a client may send to the action route. There is deliberately no playerId here:
@@ -41,5 +42,6 @@ export const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("wolfVote"), targetId }),
   z.object({ type: z.literal("seerAction"), targetId }),
   z.object({ type: z.literal("hunterAction"), targetId }),
+  z.object({ type: z.literal("guess"), targetId, role: roleSchema }),
   z.object({ type: z.literal("vote"), targetId }),
 ]);

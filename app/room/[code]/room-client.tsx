@@ -13,6 +13,7 @@ import {
   ROLE_INFO,
   configProblem,
   defaultConfig,
+  isWolfPack,
   rolesIn,
   totalRoles,
 } from "@/game/roles";
@@ -67,6 +68,10 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
       return `${nameOf(event.hunterId)} was the hunter and takes one last shot`;
     case "hunter_shot":
       return `${nameOf(event.hunterId)} shot ${nameOf(event.targetId)}`;
+    case "guess_result":
+      return event.correct
+        ? `${nameOf(event.guesserId)} correctly guessed ${nameOf(event.targetId)} as ${ROLE_LABEL[event.guessedRole]}`
+        : `${nameOf(event.guesserId)} guessed wrong and died`;
     case "vote_started":
       return "Voting has begun";
     case "vote_result":
@@ -365,7 +370,8 @@ export default function RoomClient({ code }: { code: string }) {
 
     if (view!.phase === "night") {
       // Roles with a night action take turns, in the order set by NIGHT_ORDER (game/roles.ts).
-      if (me.role && NIGHT_ORDER.includes(me.role)) {
+      const nightRole = me.role ? (isWolfPack(me.role) ? "werewolf" : me.role) : null;
+      if (nightRole && NIGHT_ORDER.includes(nightRole)) {
         if (!view!.myNightTurn) {
           return (
             <p className="text-neutral-400">
@@ -373,8 +379,8 @@ export default function RoomClient({ code }: { code: string }) {
             </p>
           );
         }
-        if (me.role === "werewolf") {
-          const targets = alivePlayers.filter((p) => p.role !== "werewolf");
+        if (nightRole === "werewolf") {
+          const targets = alivePlayers.filter((p) => !p.role || !isWolfPack(p.role));
           return (
             <div className="space-y-2">
               <Picker
@@ -389,7 +395,7 @@ export default function RoomClient({ code }: { code: string }) {
             </div>
           );
         }
-        if (me.role === "seer") {
+        if (nightRole === "seer") {
           return view!.hasActed ? (
             <p className="text-neutral-400">You have inspected someone. Waiting for morning…</p>
           ) : (
@@ -410,6 +416,14 @@ export default function RoomClient({ code }: { code: string }) {
       return (
         <div className="space-y-3">
           <p className="text-neutral-300">It is daytime. Discuss who the werewolf might be.</p>
+          {me.alive && view!.myGuesses > 0 && others.length > 0 && (
+            <GuessPanel
+              guessesLeft={view!.myGuesses}
+              players={others}
+              busy={busy}
+              onGuess={(targetId, role) => act({ type: "guess", targetId, role })}
+            />
+          )}
           {canStartVote ? (
             <button className={primaryButton} disabled={busy} onClick={() => act({ type: "startVote" })}>
               Start the vote
@@ -470,6 +484,11 @@ export default function RoomClient({ code }: { code: string }) {
               {me.role === "hitman" && view.myTargetId && (
                 <p className="text-sm">
                   Your target: <strong>{nameOf(view.myTargetId)}</strong>
+                </p>
+              )}
+              {me.alive && ROLE_INFO[me.role].canGuess && (
+                <p className="text-sm">
+                  Banked guesses: <strong>{view.myGuesses}</strong>
                 </p>
               )}
               {view.myGoalDone && <p className="text-sm text-green-400">You have completed your goal.</p>}
@@ -698,6 +717,72 @@ function Picker({
             {p.name}
           </button>
         ))}
+      </div>
+    </div>
+  );
+}
+
+function GuessPanel({
+  guessesLeft,
+  players,
+  busy,
+  onGuess,
+}: {
+  guessesLeft: number;
+  players: Player[];
+  busy: boolean;
+  onGuess: (targetId: string, role: Role) => void;
+}) {
+  const [targetId, setTargetId] = useState("");
+  const [role, setRole] = useState<Role>(ROLES[0]);
+  const validTarget = players.some((p) => p.id === targetId) ? targetId : "";
+
+  return (
+    <div className="space-y-3 rounded-lg border border-neutral-800 p-3">
+      <div className="flex items-center justify-between">
+        <span className="text-sm font-semibold">Guess a player&apos;s role</span>
+        <span className="text-xs text-neutral-400">{guessesLeft} left</span>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {players.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            disabled={busy}
+            onClick={() => setTargetId(p.id)}
+            className={`rounded-lg border px-3 py-1.5 text-sm disabled:opacity-50 ${
+              validTarget === p.id ? "border-neutral-100 bg-neutral-800" : "border-neutral-600 hover:bg-neutral-800"
+            }`}
+          >
+            {p.name}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <select
+          className="rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-1.5 text-sm text-neutral-100"
+          value={role}
+          disabled={busy}
+          onChange={(e) => setRole(e.target.value as Role)}
+        >
+          {ROLES.map((r) => (
+            <option key={r} value={r}>
+              {ROLE_LABEL[r]}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          className="rounded-lg bg-neutral-100 px-3 py-1.5 text-sm font-medium text-neutral-900 hover:bg-white disabled:opacity-50"
+          disabled={busy || !validTarget}
+          onClick={() => {
+            if (!validTarget) return;
+            onGuess(validTarget, role);
+            setTargetId("");
+          }}
+        >
+          Submit guess
+        </button>
       </div>
     </div>
   );

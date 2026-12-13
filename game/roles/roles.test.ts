@@ -36,6 +36,26 @@ describe("role registry", () => {
     expect(rolesIn("neutral").sort()).toEqual(["hitman", "jester", "survivor"]);
   });
 
+  it("files detective under Good and stalker under Evil", () => {
+    expect(rolesIn("good")).toContain("detective");
+    expect(rolesIn("evil")).toContain("stalker");
+  });
+
+  it("rejects a room where wolf-pack roles (werewolves + stalkers) fill every seat", () => {
+    const allWolfPack = {
+      werewolf: 2,
+      stalker: 2,
+      seer: 0,
+      hunter: 0,
+      detective: 0,
+      villager: 0,
+      jester: 0,
+      hitman: 0,
+      survivor: 0,
+    };
+    expect(configProblem(4, allWolfPack)).toMatch(/not be a werewolf/);
+  });
+
   it("only puts roles with a night ability in the night order", () => {
     for (const role of NIGHT_ORDER) expect(ROLE_INFO[role].night).toBeDefined();
     for (const role of ROLES) {
@@ -55,7 +75,7 @@ describe("automatic role split", () => {
   });
 
   it("matches the usual split, with no neutral roles", () => {
-    const none = { jester: 0, hitman: 0, survivor: 0 };
+    const none = { detective: 0, stalker: 0, jester: 0, hitman: 0, survivor: 0 };
     expect(defaultConfig(4)).toEqual({ werewolf: 1, seer: 1, hunter: 0, villager: 2, ...none });
     expect(defaultConfig(8)).toEqual({ werewolf: 2, seer: 1, hunter: 1, villager: 4, ...none });
   });

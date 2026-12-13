@@ -13,16 +13,18 @@ GOOD
 - Villager: no ability
 - Seer: night action, check one player, sees their EXACT role
 - Hunter: when they die (any cause), they shoot one player
-- Detective (guesser): day action. Earns 1 guess every 2 rounds, banking is
-  uncapped. Guess a living player's role (any role): correct = target dies,
-  wrong = Detective dies. Can guess teammates. Multiple guesses per day are
-  allowed, one by one; a guesser continues only after a correct guess.
+- Detective (guesser): day action. Earns 1 guess every 2 rounds (on Day 2,
+  4, 6, ...), banking is uncapped. Guess a living player's role (any role):
+  correct = target dies, wrong = Detective dies. Can guess teammates, but
+  guessing yourself is not allowed. Multiple guesses per day are allowed,
+  one by one; a guesser continues only after a correct guess.
 
 EVIL
 - Werewolf: joins the nightly wolf kill
 - Stalker: a Werewolf with an extra ability. Earns 1 guess per 2 successful
-  evil-team kills (neutral kills and blocked kills don't count). Same guess
-  rules as the Detective, can guess teammates, banking uncapped.
+  evil-team kills (only nightly wolf-pack kills count; guess kills, neutral
+  kills, and blocked kills don't count). Same guess rules as the Detective,
+  can guess teammates (not yourself), banking uncapped.
 
 NEUTRAL KILLER
 - Arsonist: douse one player at night (every 2 days); ignite during the

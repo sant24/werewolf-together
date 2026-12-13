@@ -29,6 +29,17 @@ describe("findWinner", () => {
     const s = gameWith([["werewolf", true], ["werewolf", false], ["villager", true], ["villager", true]]);
     expect(findWinner(s)).toBeNull();
   });
+
+  it("counts Stalkers toward evil and blocks good until all Stalkers are eliminated", () => {
+    // 1 werewolf + 1 stalker vs 2 villagers -> evil ties everyone else and wins
+    expect(findWinner(gameWith([["werewolf", true], ["stalker", true], ["villager", true], ["villager", true]]))).toBe("evil");
+    // 0 werewolves + 1 stalker vs 2 villagers -> game goes on (good has not won yet)
+    expect(findWinner(gameWith([["werewolf", false], ["stalker", true], ["villager", true], ["villager", true]]))).toBeNull();
+    // 1 stalker vs 1 villager -> stalker alone ties and wins for evil
+    expect(findWinner(gameWith([["werewolf", false], ["stalker", true], ["villager", true]]))).toBe("evil");
+    // 0 werewolves + 0 living stalkers -> good wins
+    expect(findWinner(gameWith([["werewolf", false], ["stalker", false], ["villager", true], ["detective", true]]))).toBe("good");
+  });
 });
 
 describe("neutral wins", () => {

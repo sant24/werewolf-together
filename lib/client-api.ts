@@ -1,6 +1,6 @@
 // FILE: lib/client-api.ts
 // Browser-side helpers: remembers who you are in each room and talks to the API routes.
-import type { GameSettings, PlayerView, RoleConfig } from "@/game/types";
+import type { GameSettings, PlayerView, Role, RoleConfig } from "@/game/types";
 
 export interface Session {
   playerId: string;
@@ -22,6 +22,7 @@ export type ClientAction =
   | { type: "returnToLobby" }
   | { type: "leave" }
   | { type: "startVote" }
+  | { type: "guess"; targetId: string; role: Role }
   | { type: "wolfVote" | "seerAction" | "hunterAction" | "vote"; targetId: string };
 
 const sessionKey = (code: string) => `werewolf:${code}`;

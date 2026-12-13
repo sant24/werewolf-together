@@ -1,8 +1,10 @@
 import type { Category, Role, RoleConfig, RoleDefinition } from "../types";
+import { detective } from "./detective";
 import { hitman } from "./hitman";
 import { hunter } from "./hunter";
 import { jester } from "./jester";
 import { seer } from "./seer";
+import { stalker } from "./stalker";
 import { survivor } from "./survivor";
 import { villager } from "./villager";
 import { werewolf } from "./werewolf";
@@ -12,7 +14,17 @@ import { werewolf } from "./werewolf";
  * types.ts, create its file in this folder, then import it and add it to this list.
  * The order below is the order the lobby shows them in.
  */
-const DEFINITIONS: RoleDefinition[] = [werewolf, seer, hunter, villager, jester, hitman, survivor];
+const DEFINITIONS: RoleDefinition[] = [
+  werewolf,
+  stalker,
+  seer,
+  hunter,
+  detective,
+  villager,
+  jester,
+  hitman,
+  survivor,
+];
 
 export const ROLE_INFO = Object.fromEntries(DEFINITIONS.map((d) => [d.id, d])) as Record<
   Role,
@@ -37,6 +49,8 @@ export const CATEGORIES: { id: Category; label: string }[] = [
 export const NIGHT_ORDER: Role[] = ["werewolf", "seer"];
 
 export const categoryOf = (role: Role): Category => ROLE_INFO[role].category;
+
+export const isWolfPack = (role: Role): boolean => !!ROLE_INFO[role].joinsWolfKill;
 
 export const rolesIn = (category: Category): Role[] =>
   ROLES.filter((role) => categoryOf(role) === category);
@@ -75,8 +89,9 @@ export function configProblem(playerCount: number, config: RoleConfig): string |
   }
   const killers = categoryTotal(config, "evil") + categoryTotal(config, "neutralKiller");
   if (killers < 1) return "Add at least 1 evil or neutral killer role";
-  // If everyone were a werewolf there would be nobody left to kill and the night could never end.
-  if (config.werewolf >= playerCount) return "At least one player must not be a werewolf";
+  // If everyone were in the wolf pack there would be nobody left to kill and the night could never end.
+  const wolfPackCount = ROLES.filter(isWolfPack).reduce((sum, r) => sum + config[r], 0);
+  if (wolfPackCount >= playerCount) return "At least one player must not be a werewolf";
   // Each Hitman needs someone else to target: a good player or a non-killer neutral.
   const targets = categoryTotal(config, "good") + categoryTotal(config, "neutral");
   if (config.hitman > 0 && targets < 2) return "The Hitman needs a good or neutral player to target";

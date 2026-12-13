@@ -19,6 +19,7 @@ import {
   categoryOf,
   configProblem,
   defaultConfig,
+  isWolfPack,
 } from "./roles";
 import { findWinner, winnersFor } from "./win-conditions";
 
@@ -62,6 +63,9 @@ export function createGame(code: string, hostId: string, hostName: string): Game
     settings: { endGameOnNeutralWin: false },
     hitmanTargets: {},
     neutralWinners: [],
+    guesses: {},
+    evilKills: 0,
+    dayGrantRound: 0,
     winner: null,
     winners: [],
   };
@@ -107,6 +111,9 @@ export function transition(
       break;
     case "hunterAction":
       hunterShoot(next, action, events, rng);
+      break;
+    case "guess":
+      guess(next, action, events, rng);
       break;
     case "startVote":
       startVote(next, action, events);
@@ -162,6 +169,9 @@ function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]
   s.winners = [];
   s.hitmanTargets = {};
   s.neutralWinners = [];
+  s.guesses = {};
+  s.evilKills = 0;
+  s.dayGrantRound = 0;
   s.votes = {};
   s.hunterShot = null;
   s.nightState = emptyNight();
@@ -214,14 +224,14 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
     p.role = roles[i];
   });
 
-  const wolfIds = s.players.filter((p) => p.role === "werewolf").map((p) => p.id);
+  const wolfIds = s.players.filter((p) => p.role && isWolfPack(p.role)).map((p) => p.id);
   events.push({ type: "game_started", to: "all" });
   for (const p of s.players) {
     events.push({
       type: "role_assigned",
       to: p.id,
       role: p.role as Role,
-      teammates: p.role === "werewolf" ? wolfIds.filter((id) => id !== p.id) : [],
+      teammates: p.role && isWolfPack(p.role) ? wolfIds.filter((id) => id !== p.id) : [],
     });
   }
 
@@ -246,7 +256,8 @@ function beginNight(s: GameState, events: GameEvent[], rng: Rng) {
 function nightActor(s: GameState, playerId: string, role: Role): Player {
   if (s.phase !== "night") fail("It is not night");
   const actor = requireAlive(s, playerId);
-  if (actor.role !== role) fail(`Only the ${role} can do that`);
+  const allowed = role === "werewolf" ? !!actor.role && isWolfPack(actor.role) : actor.role === role;
+  if (!allowed) fail(`Only the ${role} can do that`);
   if (NIGHT_ORDER[s.nightState.step] !== role) fail(`It is not the ${role}'s turn`);
   return actor;
 }
@@ -254,7 +265,7 @@ function nightActor(s: GameState, playerId: string, role: Role): Player {
 function wolfVote(s: GameState, a: OF<"wolfVote">, events: GameEvent[], rng: Rng) {
   nightActor(s, a.playerId, "werewolf");
   const target = requireTarget(s, a.targetId);
-  if (target.role === "werewolf") fail("Werewolves cannot target each other");
+  if (target.role && isWolfPack(target.role)) fail("Werewolves cannot target each other");
 
   s.nightState.wolfVotes[a.playerId] = target.id; // wolves may change their vote until all have voted
   advanceNight(s, events, rng);
@@ -276,10 +287,17 @@ function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng
   advanceNight(s, events, rng);
 }
 
+/** Living players acting during `role`'s night turn (wolf-pack roles share the werewolf turn). */
+function nightActors(s: GameState, role: Role): Player[] {
+  return role === "werewolf"
+    ? s.players.filter((p) => p.alive && !!p.role && isWolfPack(p.role))
+    : alive(s, role);
+}
+
 /** True when every living player of this role has finished their night action. */
 function roleDone(s: GameState, role: Role): boolean {
   const night = ROLE_INFO[role].night;
-  return night ? night.isDone(s, alive(s, role)) : true; // roles without a night ability never hold up the night
+  return night ? night.isDone(s, nightActors(s, role)) : true; // roles without a night ability never hold up the night
 }
 
 /**
@@ -298,7 +316,7 @@ function advanceNight(s: GameState, events: GameEvent[], rng: Rng, announce = fa
     return;
   }
   if (announce || s.nightState.step !== from) {
-    for (const player of alive(s, NIGHT_ORDER[s.nightState.step])) {
+    for (const player of nightActors(s, NIGHT_ORDER[s.nightState.step])) {
       events.push({ type: "night_turn", to: player.id });
     }
   }
@@ -308,10 +326,11 @@ function resolveNight(s: GameState, events: GameEvent[], rng: Rng) {
   const top = topTargets(tally(s.nightState.wolfVotes));
   const victimId = top.length > 0 ? top[Math.floor(rng() * top.length)] : null; // split votes: random among tied
 
-  if (victimId) killPlayer(s, victimId, "night", events, rng);
-  events.push({ type: "night_result", to: "all", killedId: victimId });
+  const killed = victimId ? killPlayer(s, victimId, "night", events, rng) : false;
+  if (killed) recordEvilKill(s);
+  events.push({ type: "night_result", to: "all", killedId: killed ? victimId : null });
 
-  afterDeath(s, events, victimId, "day", rng);
+  afterDeath(s, events, killed ? victimId : null, "day", rng);
 }
 
 // ---------------------------------------------------------------------------
@@ -343,8 +362,31 @@ function afterDeath(
 /** Checks for a winner, otherwise moves on to the day discussion or the next night. */
 function proceed(s: GameState, events: GameEvent[], next: "day" | "night", rng: Rng) {
   if (checkWin(s, events)) return;
-  if (next === "day") s.phase = "day";
+  if (next === "day") beginDay(s);
   else beginNight(s, events, rng);
+}
+
+/** Enters day discussion and grants Detectives a guess once per even round (Day 2, 4, 6, ...). */
+function beginDay(s: GameState) {
+  s.phase = "day";
+  if (s.dayGrantRound < s.round) {
+    s.dayGrantRound = s.round;
+    if (s.round % 2 === 0) {
+      for (const p of alive(s, "detective")) {
+        s.guesses[p.id] = (s.guesses[p.id] ?? 0) + 1;
+      }
+    }
+  }
+}
+
+/** Counts a successful nightly wolf-pack kill and awards living Stalkers a guess every 2 kills. */
+function recordEvilKill(s: GameState) {
+  s.evilKills += 1;
+  if (s.evilKills % 2 === 0) {
+    for (const p of alive(s, "stalker")) {
+      s.guesses[p.id] = (s.guesses[p.id] ?? 0) + 1;
+    }
+  }
 }
 
 function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], rng: Rng) {
@@ -371,6 +413,37 @@ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], r
 // ---------------------------------------------------------------------------
 // Day and vote
 // ---------------------------------------------------------------------------
+
+/** Guesser (Detective or Stalker) guesses a living player's exact role during the day. */
+function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng) {
+  if (s.phase !== "day") fail("Guesses are only allowed during the day");
+  const guesser = requireAlive(s, a.playerId);
+  if (!guesser.role || !ROLE_INFO[guesser.role].canGuess) fail("Your role cannot guess");
+  if ((s.guesses[guesser.id] ?? 0) < 1) fail("You have no guesses available");
+  if (!ROLES.includes(a.role)) fail("Invalid role");
+
+  const target = requireTarget(s, a.targetId); // checked before spending the guess
+  if (target.id === guesser.id) fail("You cannot guess yourself");
+
+  s.guesses[guesser.id] -= 1;
+  const correct = target.role === a.role;
+  const victimId = correct ? target.id : guesser.id;
+  killPlayer(s, victimId, "guess", events, rng);
+  events.push({
+    type: "guess_result",
+    to: "all",
+    guesserId: guesser.id,
+    targetId: target.id,
+    guessedRole: a.role,
+    correct,
+  });
+
+  if (correct) {
+    afterDeath(s, events, target.id, "day", rng);
+  } else {
+    proceed(s, events, "day", rng);
+  }
+}
 
 /** Host moves the game from discussion to voting (any living player if the host is dead). */
 function startVote(s: GameState, a: OF<"startVote">, events: GameEvent[]) {
@@ -435,12 +508,14 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
     s.phase === "ended" ||
     !p.alive || // dead players' roles are revealed
     p.id === viewerId ||
-    (me?.role === "werewolf" && p.role === "werewolf"); // wolves know each other
+    (!!me?.role && isWolfPack(me.role) && !!p.role && isWolfPack(p.role)); // wolf pack knows each other
+
+  const myNightRole = me?.role ? (isWolfPack(me.role) ? "werewolf" : me.role) : null;
 
   let hasActed = false;
   if (me?.alive) {
     if (s.phase === "night") {
-      const night = me.role ? ROLE_INFO[me.role].night : undefined;
+      const night = myNightRole ? ROLE_INFO[myNightRole].night : undefined;
       if (night) hasActed = night.hasActed(s, me);
     } else if (s.phase === "vote") {
       hasActed = !!s.votes[me.id];
@@ -448,7 +523,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
   }
 
   const myNightTurn =
-    s.phase === "night" && !!me?.alive && NIGHT_ORDER[s.nightState.step] === me.role;
+    s.phase === "night" && !!me?.alive && !!myNightRole && NIGHT_ORDER[s.nightState.step] === myNightRole;
 
   return {
     code: s.code,
@@ -470,6 +545,7 @@ export function viewFor(s: GameState, viewerId: string): PlayerView {
     settings: s.settings ?? { endGameOnNeutralWin: false },
     myTargetId: (me?.role === "hitman" ? s.hitmanTargets?.[me.id] : undefined) ?? null,
     myGoalDone: !!me && (s.neutralWinners ?? []).includes(me.id),
+    myGuesses: me?.alive ? (s.guesses?.[me.id] ?? 0) : 0,
     hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterIds[0] } : null,
   };
 }
@@ -512,11 +588,12 @@ function makeContext(s: GameState, events: GameEvent[], rng: Rng): HookContext {
 }
 
 /** Kills a player, then lets every role react to the death (Jester win, Hitman target, ...). */
-function killPlayer(s: GameState, id: string, cause: DeathCause, events: GameEvent[], rng: Rng) {
+function killPlayer(s: GameState, id: string, cause: DeathCause, events: GameEvent[], rng: Rng): boolean {
   const victim = s.players.find((x) => x.id === id);
-  if (!victim || !victim.alive) return;
+  if (!victim || !victim.alive) return false;
   victim.alive = false;
   for (const role of ROLES) ROLE_INFO[role].onPlayerDied?.(makeContext(s, events, rng), victim, cause);
+  return true;
 }
 
 function tally(votes: Record<string, string>): Record<string, number> {
