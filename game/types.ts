@@ -1,10 +1,35 @@
-export type Role = "villager" | "werewolf" | "seer" | "hunter";
+export type Role = "villager" | "werewolf" | "seer" | "hunter" | "jester" | "hitman" | "survivor";
 export type Phase = "lobby" | "night" | "day" | "vote" | "hunterShot" | "ended";
-export type Team = "good" | "evil";
+/**
+ * Who a game can end for. "good" and "evil" are the teams; "neutral" means a neutral player
+ * (Jester, Hitman) completed their goal and the host chose to end the game when that happens.
+ */
+export type Team = "good" | "evil" | "neutral";
 
+export type Rng = () => number;
 
+/** How a player died. Role hooks use this (the Jester only wins if the cause is "vote"). */
+export type DeathCause = "night" | "vote" | "hunter";
+
+/** Host settings that are not role counts. */
+export interface GameSettings {
+  /** End the game as soon as a Jester or Hitman completes their goal. */
+  endGameOnNeutralWin: boolean;
+}
+
+/** What a role hook can read and change. Hooks mutate `s` and add to `events`. */
+export interface HookContext {
+  s: GameState;
+  events: GameEvent[];
+  rng: Rng;
+  categoryOf(role: Role): Category;
+}
+
+/** What a role can do at night. Roles that have one take turns, in NIGHT_ORDER (roles/index.ts). */
 export interface NightAbility {
+  /** True once every living player of the role has finished their night action. */
   isDone(s: GameState, actors: Player[]): boolean;
+  /** True if this player has already acted tonight. */
   hasActed(s: GameState, player: Player): boolean;
 }
 
@@ -13,32 +38,45 @@ export interface RoleDefinition {
   id: Role;
   label: string;
   category: Category;
+  /** One or two sentences shown to the player: what they do and how they win. */
+  description: string;
+  /** How many the automatic role split gives this role (not used by the filler role). */
   defaultCount?: (playerCount: number) => number;
+  /** This role takes every place the other roles leave open (the villager). */
   fillsRemainder?: boolean;
+  /** The role's night ability, if it has one. */
   night?: NightAbility;
+  /** When a player of this role dies they shoot one other player (the hunter). */
   shootsOnDeath?: boolean;
+  /** Runs once when the game starts, after roles are dealt (the Hitman picks targets here). */
+  onGameStart?(ctx: HookContext): void;
+  /** Runs whenever anyone dies. The hook decides if the death matters to this role. */
+  onPlayerDied?(ctx: HookContext, victim: Player, cause: DeathCause): void;
 }
 
 export interface Player {
   id: string;
   name: string;
-  role: Role | null;
+  role: Role | null; // null while the game is in the lobby
   alive: boolean;
 }
 
 export interface NightState {
+  /** Which entry of NIGHT_ORDER (game/roles.ts) is acting right now. */
   step: number;
-  wolfVotes: Record<string, string>; 
-  seerTargets: Record<string, string>;
+  wolfVotes: Record<string, string>; // werewolf id -> target id
+  seerTargets: Record<string, string>; // seer id -> the player they inspected
 }
 
-
+/** The four groups roles are sorted into in the lobby. */
 export type Category = "evil" | "neutralKiller" | "neutral" | "good";
 
-
+/** How many of each role the host wants. null in GameState means "automatic". */
 export type RoleConfig = Record<Role, number>;
 
+/** Set while the game is paused waiting for a dead hunter to take their shot. */
 export interface HunterShotState {
+  /** Dead hunters who still owe a shot; the first one shoots now. */
   hunterIds: string[];
   /** Where the game continues once every shot has been taken. */
   next: "day" | "night";
@@ -55,6 +93,9 @@ export interface GameState {
   votes: Record<string, string>; // voter id -> target id
   hunterShot: HunterShotState | null;
   roleConfig: RoleConfig | null; // null = automatic
+  settings: GameSettings;
+  hitmanTargets: Record<string, string>; // Hitman id -> the player they must get voted out
+  neutralWinners: string[]; // Jester/Hitman players who have completed their goal
   winner: Team | null; // null until the game has ended
   winners: string[]; // ids of every player on the winning side, set when the game ends
 }
@@ -63,6 +104,7 @@ export type Action =
   | { type: "join"; playerId: string; name: string }
   | { type: "leave"; playerId: string }
   | { type: "setRoles"; playerId: string; config: RoleConfig | null } // host only, lobby only
+  | { type: "setSettings"; playerId: string; settings: GameSettings } // host only, lobby only
   | { type: "start"; playerId: string }
   | { type: "returnToLobby"; playerId: string } // host only, after the game has ended
   | { type: "wolfVote"; playerId: string; targetId: string }
@@ -79,6 +121,10 @@ export type GameEvent =
   | { type: "player_joined"; to: "all"; playerId: string; name: string }
   | { type: "player_left"; to: "all"; playerId: string }
   | { type: "roles_updated"; to: "all"; config: RoleConfig | null }
+  | { type: "settings_updated"; to: "all"; settings: GameSettings }
+  | { type: "hitman_target"; to: string; targetId: string } // private: your Hitman target
+  | { type: "role_changed"; to: string; role: Role } // private: e.g. Hitman -> Survivor
+  | { type: "goal_completed"; to: string; role: Role } // private: you have won your goal
   | { type: "game_started"; to: "all" }
   | { type: "role_assigned"; to: string; role: Role; teammates: string[] }
   | { type: "night_started"; to: "all"; round: number }
@@ -114,6 +160,11 @@ export interface PlayerView {
   myNightTurn: boolean;
   /** The host's role settings (null = automatic). */
   roleConfig: RoleConfig | null;
+  settings: GameSettings;
+  /** If I am a Hitman: the player I must get voted out. */
+  myTargetId: string | null;
+  /** True once I have completed my own goal (Jester voted out, Hitman's target voted out). */
+  myGoalDone: boolean;
   /** Set during the "hunterShot" phase so the UI knows whose shot it is. */
   hunterShot: { hunterId: string } | null;
 }
