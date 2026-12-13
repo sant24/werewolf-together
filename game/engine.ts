@@ -10,6 +10,7 @@ import type {
   PlayerView,
   Rng,
   Role,
+  RoleConfig,
 } from "./types";
 import {
   NIGHT_ORDER,
@@ -71,6 +72,35 @@ export function createGame(code: string, hostId: string, hostName: string): Game
   };
 }
 
+/** Fills in fields added in newer versions so rooms already stored in Redis keep working. */
+export function normalizeState(raw: GameState): GameState {
+  const roleConfig = raw.roleConfig
+    ? (Object.fromEntries(ROLES.map((role) => [role, raw.roleConfig?.[role] ?? 0])) as RoleConfig)
+    : null;
+  return {
+    ...raw,
+    nightState: {
+      step: raw.nightState?.step ?? 0,
+      wolfVotes: raw.nightState?.wolfVotes ?? {},
+      seerTargets: raw.nightState?.seerTargets ?? {},
+    },
+    votes: raw.votes ?? {},
+    hunterShot: raw.hunterShot ?? null,
+    roleConfig,
+    settings: {
+      endGameOnNeutralWin: raw.settings?.endGameOnNeutralWin ?? false,
+    },
+    hitmanTargets: raw.hitmanTargets ?? {},
+    neutralWinners: raw.neutralWinners ?? [],
+    guesses: raw.guesses ?? {},
+    evilKills: typeof raw.evilKills === "number" && Number.isFinite(raw.evilKills) ? raw.evilKills : 0,
+    dayGrantRound:
+      typeof raw.dayGrantRound === "number" && Number.isFinite(raw.dayGrantRound) ? raw.dayGrantRound : 0,
+    winner: raw.winner ?? null,
+    winners: raw.winners ?? [],
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Main entry point
 // ---------------------------------------------------------------------------
@@ -84,7 +114,7 @@ export function transition(
   action: Action,
   rng: Rng = Math.random,
 ): TransitionResult {
-  const next = structuredClone(state);
+  const next = normalizeState(structuredClone(state));
   const events: GameEvent[] = [];
 
   switch (action.type) {
@@ -218,6 +248,14 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
   const config = s.roleConfig ?? defaultConfig(s.players.length);
   const problem = configProblem(s.players.length, config);
   if (problem) fail(`Role settings do not fit ${s.players.length} players: ${problem}`);
+
+  s.hitmanTargets = {};
+  s.neutralWinners = [];
+  s.guesses = {};
+  s.evilKills = 0;
+  s.dayGrantRound = 0;
+  s.winner = null;
+  s.winners = [];
 
   const roles = shuffle(buildRoles(config), rng);
   s.players.forEach((p, i) => {
@@ -369,7 +407,9 @@ function proceed(s: GameState, events: GameEvent[], next: "day" | "night", rng: 
 /** Enters day discussion and grants Detectives a guess once per even round (Day 2, 4, 6, ...). */
 function beginDay(s: GameState) {
   s.phase = "day";
-  if (s.dayGrantRound < s.round) {
+  s.guesses ??= {};
+  const granted = s.dayGrantRound ?? 0;
+  if (granted < s.round) {
     s.dayGrantRound = s.round;
     if (s.round % 2 === 0) {
       for (const p of alive(s, "detective")) {
@@ -381,7 +421,8 @@ function beginDay(s: GameState) {
 
 /** Counts a successful nightly wolf-pack kill and awards living Stalkers a guess every 2 kills. */
 function recordEvilKill(s: GameState) {
-  s.evilKills += 1;
+  s.evilKills = (s.evilKills ?? 0) + 1;
+  s.guesses ??= {};
   if (s.evilKills % 2 === 0) {
     for (const p of alive(s, "stalker")) {
       s.guesses[p.id] = (s.guesses[p.id] ?? 0) + 1;
@@ -419,6 +460,7 @@ function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng) {
   if (s.phase !== "day") fail("Guesses are only allowed during the day");
   const guesser = requireAlive(s, a.playerId);
   if (!guesser.role || !ROLE_INFO[guesser.role].canGuess) fail("Your role cannot guess");
+  s.guesses ??= {};
   if ((s.guesses[guesser.id] ?? 0) < 1) fail("You have no guesses available");
   if (!ROLES.includes(a.role)) fail("Invalid role");
 
@@ -501,7 +543,8 @@ function checkWin(s: GameState, events: GameEvent[]): boolean {
 // What each player is allowed to see
 // ---------------------------------------------------------------------------
 
-export function viewFor(s: GameState, viewerId: string): PlayerView {
+export function viewFor(state: GameState, viewerId: string): PlayerView {
+  const s = normalizeState(state);
   const me = s.players.find((p) => p.id === viewerId) ?? null;
 
   const canSeeRole = (p: Player) =>

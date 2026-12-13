@@ -1170,3 +1170,79 @@ describe("viewFor", () => {
     expect(view.players.every((p) => p.role !== null)).toBe(true);
   });
 });
+
+describe("legacy state compatibility", () => {
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ ...NO_ROLES, ...c });
+
+  function stripPhase3(state: GameState): GameState {
+    const legacy = structuredClone(state) as unknown as Record<string, unknown>;
+    delete legacy.guesses;
+    delete legacy.evilKills;
+    delete legacy.dayGrantRound;
+    return legacy as unknown as GameState;
+  }
+
+  it("handles missing guesses and evilKills when a night kill awards a Stalker guess", () => {
+    const base = startedWith(6, full({ stalker: 1, villager: 5 }));
+    const stalker = idOf(base, "stalker");
+    const victim = idOf(base, "villager", 0);
+    const legacy = { ...stripPhase3(base), evilKills: 1 } as GameState;
+
+    const res = step(legacy, { type: "wolfVote", playerId: stalker, targetId: victim });
+    expect(res.state.phase).toBe("day");
+    expect(res.state.evilKills).toBe(2);
+    expect(res.state.guesses).toEqual({ [stalker]: 1 });
+    expect(viewFor(res.state, stalker).myGuesses).toBe(1);
+  });
+
+  it("handles missing guesses and dayGrantRound when a Detective enters Day 2", () => {
+    const base = startedWith(6, full({ werewolf: 1, detective: 1, villager: 4 }));
+    const wolf = idOf(base, "werewolf");
+    const det = idOf(base, "detective");
+    const victim = idOf(base, "villager", 0);
+    const legacy = { ...stripPhase3(base), round: 2 } as GameState;
+
+    const res = step(legacy, { type: "wolfVote", playerId: wolf, targetId: victim });
+    expect(res.state.phase).toBe("day");
+    expect(res.state.dayGrantRound).toBe(2);
+    expect(res.state.guesses).toEqual({ [det]: 1 });
+    expect(viewFor(res.state, det).myGuesses).toBe(1);
+  });
+
+  it("rejects guess cleanly and renders viewFor when guesses is missing", () => {
+    const base = startedWith(5, full({ werewolf: 1, detective: 1, villager: 3 }));
+    const wolf = idOf(base, "werewolf");
+    const det = idOf(base, "detective");
+    const day = step(base, { type: "wolfVote", playerId: wolf, targetId: idOf(base, "villager", 0) }).state;
+    const legacy = stripPhase3(day);
+
+    expect(viewFor(legacy, det).myGuesses).toBe(0);
+    expect(() =>
+      step(legacy, { type: "guess", playerId: det, targetId: wolf, role: "werewolf" }),
+    ).toThrow(/no guesses/);
+  });
+
+  it("starts a legacy lobby whose roleConfig omits detective and stalker", () => {
+    let lobby = createGame("ABCD", "p0", "P0");
+    for (let i = 1; i < 4; i++) lobby = step(lobby, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
+    const legacyLobby = stripPhase3(lobby) as unknown as Record<string, unknown>;
+    legacyLobby.roleConfig = { werewolf: 1, seer: 1, hunter: 0, villager: 2, jester: 0, hitman: 0, survivor: 0 };
+
+    const started = step(legacyLobby as unknown as GameState, { type: "start", playerId: "p0" }).state;
+    expect(started.phase).toBe("night");
+    expect(started.guesses).toEqual({});
+    expect(started.evilKills).toBe(0);
+    expect(started.dayGrantRound).toBe(0);
+    expect(started.roleConfig).toEqual({
+      werewolf: 1,
+      stalker: 0,
+      seer: 1,
+      hunter: 0,
+      detective: 0,
+      villager: 2,
+      jester: 0,
+      hitman: 0,
+      survivor: 0,
+    });
+  });
+});

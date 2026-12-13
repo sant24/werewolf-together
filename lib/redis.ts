@@ -1,5 +1,6 @@
 import {Redis} from "@upstash/redis";
 import { customAlphabet, nanoid} from "nanoid";
+import { normalizeState } from "@/game/engine";
 import type { GameState } from "@/game/types";
 
 
@@ -25,7 +26,8 @@ const tokensKey = (code: string) => `room:${code}:tokens`;
 const lockKey = (code: string) => `room:${code}:lock`;
 
 export async function loadGame(code: string): Promise<GameState | null> {
-  return redis().get<GameState>(roomKey(code));
+  const state = await redis().get<GameState>(roomKey(code));
+  return state ? normalizeState(state) : null;
 }
  
 export async function saveGame(state: GameState): Promise<void> {
