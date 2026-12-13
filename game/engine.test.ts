@@ -1,5 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { advanceIfTimedOut, createGame, transition, viewFor, EngineError, NIGHT_STEP_TIMEOUT_MS } from "./engine";
+import {
+  advanceIfTimedOut,
+  createGame,
+  isNightStepTimedOut,
+  transition,
+  viewFor,
+  EngineError,
+  NIGHT_STEP_TIMEOUT_MS,
+  WOLF_STEP_TIMEOUT_MS,
+} from "./engine";
 import type { Action, GameState, Role, RoleConfig } from "./types";
 import { NIGHT_ORDER, configProblem, defaultConfig } from "./roles";
 
@@ -1758,6 +1767,65 @@ describe("arsonist", () => {
     expect(timedOut.state.phase).toBe("ended");
     expect(timedOut.state.winner).toBe("evil");
     expect(timedOut.state.winners).toEqual([wolf]);
+  });
+
+  it("gives the wolf step a 60s timeout and discards incomplete wolf votes so nobody dies", () => {
+    let s = createGame("ABCD", "p0", "P0");
+    for (let i = 1; i < 6; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
+    s = step(s, {
+      type: "setRoles",
+      playerId: "p0",
+      config: full({ werewolf: 1, stalker: 1, seer: 1, villager: 3 }),
+    }).state;
+    const t0 = 1_000;
+    s = transition(s, { type: "start", playerId: "p0" }, rng, t0).state;
+
+    const wolf = idOf(s, "werewolf");
+    const seer = idOf(s, "seer");
+    const v0 = idOf(s, "villager", 0);
+
+    // Werewolf votes v0, Stalker is AFK
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: v0 }, rng, t0).state;
+    expect(isNightStepTimedOut(s, t0 + NIGHT_STEP_TIMEOUT_MS)).toBe(false);
+    expect(advanceIfTimedOut(s, t0 + WOLF_STEP_TIMEOUT_MS - 1, rng)).toBeNull();
+
+    // At 60s, wolf step times out: partial wolfVotes cleared, Seer turn opens with no public events
+    expect(isNightStepTimedOut(s, t0 + WOLF_STEP_TIMEOUT_MS)).toBe(true);
+    const afterWolfTimeout = advanceIfTimedOut(s, t0 + WOLF_STEP_TIMEOUT_MS, rng)!;
+    expect(afterWolfTimeout).not.toBeNull();
+    expect(afterWolfTimeout.state.nightState.wolfVotes).toEqual({});
+    expect(afterWolfTimeout.events.filter((e) => e.to === "all")).toEqual([]);
+    expect(afterWolfTimeout.events.filter((e) => e.type === "night_turn")).toEqual([{ type: "night_turn", to: seer }]);
+
+    // Seer acts -> night resolves with nobody killed and evilKills still 0
+    const afterSeer = transition(
+      afterWolfTimeout.state,
+      { type: "seerAction", playerId: seer, targetId: wolf },
+      rng,
+      t0 + WOLF_STEP_TIMEOUT_MS + 1_000,
+    );
+    expect(afterSeer.state.phase).toBe("day");
+    expect(afterSeer.state.players.every((p) => p.alive)).toBe(true);
+    expect(afterSeer.state.evilKills).toBe(0);
+    expect(afterSeer.events.find((e) => e.type === "night_result")).toEqual({
+      type: "night_result",
+      to: "all",
+      killedId: null,
+    });
+  });
+
+  it("times out a solo AFK wolf at 60s with nobody killed", () => {
+    let s = createGame("ABCD", "p0", "P0");
+    for (let i = 1; i < 4; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `P${i}` }).state;
+    s = step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, villager: 3 }) }).state;
+    const t0 = 2_000;
+    s = transition(s, { type: "start", playerId: "p0" }, rng, t0).state;
+
+    expect(advanceIfTimedOut(s, t0 + WOLF_STEP_TIMEOUT_MS - 1, rng)).toBeNull();
+    const res = advanceIfTimedOut(s, t0 + WOLF_STEP_TIMEOUT_MS, rng)!;
+    expect(res.state.phase).toBe("day");
+    expect(res.state.players.every((p) => p.alive)).toBe(true);
+    expect(res.events).toEqual([{ type: "night_result", to: "all", killedId: null }]);
   });
 });
 

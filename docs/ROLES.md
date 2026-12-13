@@ -2,6 +2,10 @@ WEREWOLF ONLINE: ROLE DEFINITIONS
 
 PHASES
 - night: wolf kill, Seer check, Arsonist douse
+- night step timeouts: wolf kill = 60s (if wolves don't finish voting in
+  time, their votes are discarded and nobody is killed that night);
+  Seer check = 30s (no inspection); Arsonist douse = 30s (treated as
+  skipping dousing, no douse banked). Timeouts emit no public step events.
 - day (discussion): guesses and ignite allowed
 - voting: no guesses, no ignite. A tie means nobody is voted out; go to night
 - hunter_shot (sub-phase): pauses the current phase and the game

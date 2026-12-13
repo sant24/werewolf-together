@@ -40,6 +40,7 @@ export interface TransitionResult {
 
 export const MIN_PLAYERS = 4;
 export const MAX_PLAYERS = 20;
+export const WOLF_STEP_TIMEOUT_MS = 60_000;
 export const NIGHT_STEP_TIMEOUT_MS = 30_000;
 const MAX_NAME_LENGTH = 20;
 
@@ -174,9 +175,25 @@ export function transition(
   return { state: next, events };
 }
 
+/** Timeout in ms for a night step: 60s for the wolf step, 30s for Seer and Arsonist. */
+export function nightStepTimeoutMs(role: Role): number {
+  return role === "werewolf" ? WOLF_STEP_TIMEOUT_MS : NIGHT_STEP_TIMEOUT_MS;
+}
+
+/** True when the current night step has exceeded its timeout. */
+export function isNightStepTimedOut(state: GameState, now: number = Date.now()): boolean {
+  if (state.phase !== "night") return false;
+  const startedAt = state.nightState?.stepStartedAt;
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return false;
+  const role = NIGHT_ORDER[state.nightState.step];
+  if (!role) return false;
+  return now - startedAt >= nightStepTimeoutMs(role);
+}
+
 /**
- * If the current night step has exceeded NIGHT_STEP_TIMEOUT_MS, treats AFK actors on that step
- * as having skipped and advances the night without emitting public step events.
+ * If the current night step has exceeded its timeout, treats AFK actors on that step as having
+ * timed out (wolves: votes discarded so no one dies; Seer/Arsonist: skipped) and advances the
+ * night without emitting public step events.
  */
 export function advanceIfTimedOut(
   state: GameState,
@@ -184,13 +201,15 @@ export function advanceIfTimedOut(
   rng: Rng = Math.random,
 ): TransitionResult | null {
   const next = normalizeState(structuredClone(state));
-  if (next.phase !== "night") return null;
-  const startedAt = next.nightState.stepStartedAt;
-  if (startedAt === null || now - startedAt < NIGHT_STEP_TIMEOUT_MS) return null;
+  if (!isNightStepTimedOut(next, now)) return null;
 
   const events: GameEvent[] = [];
   const role = NIGHT_ORDER[next.nightState.step];
-  if (role === "arsonist") {
+  if (role === "werewolf") {
+    next.nightState.wolfVotes = {}; // wolves did not finish/agree in time -> nobody dies tonight
+    next.nightState.step += 1;
+    advanceNight(next, events, rng, true, now);
+  } else if (role === "arsonist") {
     for (const p of nightActors(next, "arsonist")) {
       if (!Object.prototype.hasOwnProperty.call(next.nightState.arsonistTargets, p.id)) {
         next.nightState.arsonistTargets[p.id] = null;
