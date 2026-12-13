@@ -107,6 +107,7 @@ export default function RoomClient({ code }: { code: string }) {
   const [inspected, setInspected] = useState<Record<string, Role>>({}); // seer results: player id -> their exact role
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const playersRef = useRef<Player[]>([]);
 
   useEffect(() => {
@@ -329,9 +330,6 @@ export default function RoomClient({ code }: { code: string }) {
           ) : (
             <p className="text-neutral-400">Waiting for the host to start the game…</p>
           )}
-          <button className={secondaryButton} disabled={busy} onClick={leave}>
-            Leave room
-          </button>
         </div>
       );
     }
@@ -349,9 +347,6 @@ export default function RoomClient({ code }: { code: string }) {
           ) : (
             <p className="text-neutral-400">Waiting for the host to return to the lobby…</p>
           )}
-          <button className={secondaryButton} disabled={busy} onClick={leave}>
-            Leave room
-          </button>
         </div>
       );
     }
@@ -489,9 +484,21 @@ export default function RoomClient({ code }: { code: string }) {
     <main className="min-h-screen flex-1 bg-neutral-950 p-4 text-neutral-100">
       <div className="mx-auto max-w-xl space-y-5">
         <header className="flex items-start justify-between gap-3">
-          <div>
-            <p className="text-xs uppercase tracking-widest text-neutral-500">Room</p>
-            <p className="font-mono text-3xl font-bold tracking-widest">{code}</p>
+          <div className="flex items-start gap-3">
+            <button
+              type="button"
+              aria-label="Leave room"
+              title="Leave room"
+              disabled={busy}
+              onClick={() => setConfirmLeave(true)}
+              className="mt-1 rounded-lg p-1.5 text-neutral-500 hover:bg-neutral-900 hover:text-neutral-200 disabled:opacity-50"
+            >
+              ←
+            </button>
+            <div>
+              <p className="text-xs uppercase tracking-widest text-neutral-500">Room</p>
+              <p className="font-mono text-3xl font-bold tracking-widest">{code}</p>
+            </div>
           </div>
           <div className="space-y-1 text-right text-sm">
             <p className="flex items-center justify-end gap-2 text-neutral-400">
@@ -580,6 +587,51 @@ export default function RoomClient({ code }: { code: string }) {
           </section>
         )}
       </div>
+
+      {confirmLeave && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="leave-dialog-title"
+          onClick={() => setConfirmLeave(false)}
+        >
+          <div
+            className="w-full max-w-xs space-y-4 rounded-xl border border-neutral-800 bg-neutral-900 p-4 text-neutral-100"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="leave-dialog-title" className="text-lg font-semibold">
+              Leave room?
+            </h2>
+            <p className="text-sm text-neutral-400">
+              {view.phase === "lobby" || view.phase === "ended"
+                ? "You will be removed from this room."
+                : "A game is in progress. Leaving clears your session on this device, and you will remain in the game on the server."}
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className={secondaryButton}
+                disabled={busy}
+                onClick={() => setConfirmLeave(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="w-full rounded-lg bg-red-600 px-4 py-2 text-center font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmLeave(false);
+                  void leave();
+                }}
+              >
+                Leave
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
@@ -773,8 +825,23 @@ function GuessPanel({
   onGuess: (targetId: string, role: Role) => void;
 }) {
   const [targetId, setTargetId] = useState("");
-  const [role, setRole] = useState<Role>(ROLES[0]);
+  const [role, setRole] = useState<Role | null>(null);
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
   const validTarget = players.some((p) => p.id === targetId) ? targetId : "";
+
+  const normalized = query.trim().toLowerCase();
+  const filteredRoles = normalized
+    ? ROLES.filter((r) => ROLE_LABEL[r].toLowerCase().includes(normalized))
+    : ROLES;
+  const clampedIndex = filteredRoles.length > 0 ? Math.min(activeIndex, filteredRoles.length - 1) : 0;
+
+  function pickRole(nextRole: Role) {
+    setRole(nextRole);
+    setQuery(ROLE_LABEL[nextRole]);
+    setOpen(false);
+  }
 
   return (
     <div className="space-y-3 rounded-lg border border-neutral-800 p-3">
@@ -797,27 +864,86 @@ function GuessPanel({
           </button>
         ))}
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <select
-          className="rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-1.5 text-sm text-neutral-100"
-          value={role}
-          disabled={busy}
-          onChange={(e) => setRole(e.target.value as Role)}
-        >
-          {ROLES.map((r) => (
-            <option key={r} value={r}>
-              {ROLE_LABEL[r]}
-            </option>
-          ))}
-        </select>
+      <div className="flex flex-wrap items-start gap-2">
+        <div className="relative min-w-44 flex-1">
+          <input
+            type="text"
+            role="combobox"
+            aria-label="Search roles"
+            aria-expanded={open}
+            aria-controls="guess-role-listbox"
+            aria-autocomplete="list"
+            placeholder="Search roles…"
+            disabled={busy}
+            value={query}
+            onFocus={() => setOpen(true)}
+            onBlur={() => setTimeout(() => setOpen(false), 120)}
+            onChange={(e) => {
+              const next = e.target.value;
+              setQuery(next);
+              setOpen(true);
+              setActiveIndex(0);
+              const exact = ROLES.find((r) => ROLE_LABEL[r].toLowerCase() === next.trim().toLowerCase());
+              setRole(exact ?? null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setOpen(true);
+                setActiveIndex((i) => (filteredRoles.length > 0 ? Math.min(i + 1, filteredRoles.length - 1) : 0));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setOpen(true);
+                setActiveIndex((i) => Math.max(i - 1, 0));
+              } else if (e.key === "Enter" && open && filteredRoles[clampedIndex]) {
+                e.preventDefault();
+                pickRole(filteredRoles[clampedIndex]);
+              } else if (e.key === "Escape") {
+                setOpen(false);
+              }
+            }}
+            className="w-full rounded-lg border border-neutral-700 bg-neutral-900 px-3 py-1.5 text-sm text-neutral-100 placeholder-neutral-500 outline-none focus:border-neutral-400 disabled:opacity-50"
+          />
+          {open && (
+            <ul
+              id="guess-role-listbox"
+              role="listbox"
+              className="absolute z-20 mt-1 max-h-48 w-full overflow-y-auto rounded-lg border border-neutral-700 bg-neutral-900 py-1 text-sm shadow-lg"
+            >
+              {filteredRoles.length === 0 ? (
+                <li className="px-3 py-1.5 text-neutral-500">No matching roles</li>
+              ) : (
+                filteredRoles.map((r, i) => (
+                  <li
+                    key={r}
+                    role="option"
+                    aria-selected={role === r}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      pickRole(r);
+                    }}
+                    onMouseEnter={() => setActiveIndex(i)}
+                    className={`cursor-pointer px-3 py-1.5 ${
+                      i === clampedIndex ? "bg-neutral-700 text-white" : "text-neutral-200 hover:bg-neutral-800"
+                    }`}
+                  >
+                    {ROLE_LABEL[r]}
+                  </li>
+                ))
+              )}
+            </ul>
+          )}
+        </div>
         <button
           type="button"
           className="rounded-lg bg-neutral-100 px-3 py-1.5 text-sm font-medium text-neutral-900 hover:bg-white disabled:opacity-50"
-          disabled={busy || !validTarget}
+          disabled={busy || !validTarget || !role}
           onClick={() => {
-            if (!validTarget) return;
+            if (!validTarget || !role) return;
             onGuess(validTarget, role);
             setTargetId("");
+            setRole(null);
+            setQuery("");
           }}
         >
           Submit guess
@@ -861,6 +987,9 @@ function JoinPrompt({ code, onJoined }: { code: string; onJoined: (session: Sess
       <button className={primaryButton} disabled={busy || !name.trim()} onClick={join}>
         Join
       </button>
+      <Link href="/" className={`block ${secondaryButton} text-center`}>
+        Back
+      </Link>
       {error && <p className="text-center text-sm text-red-400">{error}</p>}
     </div>
   );
