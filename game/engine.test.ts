@@ -2248,7 +2248,8 @@ describe("viewFor", () => {
     const paused = playNight(s, hunter).state;
     const view = viewFor(paused, idOf(paused, "villager"));
     expect(view.phase).toBe("hunterShot");
-    expect(view.hunterShot).toEqual({ hunterId: hunter });
+    expect(view.hunterShot).toMatchObject({ hunterId: hunter });
+    expect(typeof view.hunterShot?.shotStartedAt).toBe("number");
   });
 
   it("reveals everyone's role when the game has ended", () => {
@@ -2261,6 +2262,60 @@ describe("viewFor", () => {
 
     const view = viewFor(s, villager);
     expect(view.players.every((p) => p.role !== null)).toBe(true);
+  });
+
+  it("only exposes nightStepDeadline to living players whose night turn it is, and exposes public phase timestamps", () => {
+    const t0 = 10_000;
+    const full = { ...NO_ROLES, werewolf: 1, seer: 1, arsonist: 1, villager: 2 };
+    let s = createGame("ABCD", "p0", "Player0");
+    for (let i = 1; i < 5; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
+    s = step(s, { type: "setRoles", playerId: "p0", config: full }).state;
+    s = transition(s, { type: "start", playerId: "p0" }, rng, t0).state;
+
+    const wolf = idOf(s, "werewolf");
+    const seer = idOf(s, "seer");
+    const arso = idOf(s, "arsonist");
+    const villager = idOf(s, "villager");
+
+    // Wolf step: only wolf sees deadline (60s)
+    expect(viewFor(s, wolf).nightStepDeadline).toEqual({ startedAt: t0, durationMs: WOLF_STEP_TIMEOUT_MS });
+    expect(viewFor(s, seer).nightStepDeadline).toBeNull();
+    expect(viewFor(s, arso).nightStepDeadline).toBeNull();
+    expect(viewFor(s, villager).nightStepDeadline).toBeNull();
+
+    // Seer step: only Seer sees deadline (30s)
+    const tSeer = t0 + 5_000;
+    s = transition(s, { type: "wolfVote", playerId: wolf, targetId: villager }, rng, tSeer).state;
+    expect(viewFor(s, wolf).nightStepDeadline).toBeNull();
+    expect(viewFor(s, seer).nightStepDeadline).toEqual({ startedAt: tSeer, durationMs: NIGHT_STEP_TIMEOUT_MS });
+    expect(viewFor(s, arso).nightStepDeadline).toBeNull();
+    expect(viewFor(s, villager).nightStepDeadline).toBeNull();
+
+    // Arsonist step: only Arsonist sees deadline (30s)
+    const tArso = t0 + 10_000;
+    s = transition(s, { type: "seerAction", playerId: seer, targetId: wolf }, rng, tArso).state;
+    expect(viewFor(s, wolf).nightStepDeadline).toBeNull();
+    expect(viewFor(s, seer).nightStepDeadline).toBeNull();
+    expect(viewFor(s, arso).nightStepDeadline).toEqual({ startedAt: tArso, durationMs: NIGHT_STEP_TIMEOUT_MS });
+    expect(viewFor(s, villager).nightStepDeadline).toBeNull();
+
+    // Day: dayStartedAt exposed, nightStepDeadline null
+    const tDay = t0 + 15_000;
+    s = transition(s, { type: "douse", playerId: arso, targetId: seer }, rng, tDay).state;
+    expect(s.phase).toBe("day");
+    expect(viewFor(s, seer).dayStartedAt).toBe(tDay);
+    expect(viewFor(s, seer).voteStartedAt).toBeNull();
+    expect(viewFor(s, seer).nightStepDeadline).toBeNull();
+
+    // Vote: voteStartedAt exposed, dayStartedAt null
+    const tVote = t0 + 20_000;
+    const living = s.players.filter((p) => p.alive);
+    for (let i = 0; i < 3; i++) {
+      s = transition(s, { type: "startVote", playerId: living[i].id }, rng, tVote).state;
+    }
+    expect(s.phase).toBe("vote");
+    expect(viewFor(s, seer).voteStartedAt).toBe(tVote);
+    expect(viewFor(s, seer).dayStartedAt).toBeNull();
   });
 });
 
@@ -2473,7 +2528,7 @@ describe("hunterShot and day discussion timeouts", () => {
       shotStartedAt: tSecond,
     });
     expect(afterFirstTimeout.events.some((e) => e.type === "hunter_shot")).toBe(false);
-    expect(viewFor(afterFirstTimeout.state, arso).hunterShot).toEqual({ hunterId: h1 });
+    expect(viewFor(afterFirstTimeout.state, arso).hunterShot).toEqual({ hunterId: h1, shotStartedAt: tSecond });
 
     // At tSecond + 44_999, h1 STILL has time left and is not skipped
     expect(advanceIfTimedOut(afterFirstTimeout.state, tSecond + HUNTER_SHOT_TIMEOUT_MS - 1, rng)).toBeNull();

@@ -930,7 +930,18 @@ export function viewFor(state: GameState, viewerId: string): PlayerView {
     startVoteNeeded: startVoteNeeded(s),
     iVotedToStart: !!me && validStartVotes.includes(me.id),
     canStartVote: !!me && canStartVote(s, me.id),
-    hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterIds[0] } : null,
+    dayStartedAt: s.phase === "day" && s.dayPausedAt === null ? s.dayStartedAt : null,
+    voteStartedAt: s.phase === "vote" ? s.voteStartedAt : null,
+    nightStepDeadline:
+      myNightTurn && s.nightState.stepStartedAt !== null
+        ? {
+            startedAt: s.nightState.stepStartedAt,
+            durationMs: nightStepTimeoutMs(NIGHT_ORDER[s.nightState.step]),
+          }
+        : null,
+    hunterShot: s.hunterShot
+      ? { hunterId: s.hunterShot.hunterIds[0], shotStartedAt: s.hunterShot.shotStartedAt }
+      : null,
   };
 }
 

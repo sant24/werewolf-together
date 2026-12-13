@@ -222,6 +222,12 @@ export interface PlayerView {
   iVotedToStart: boolean;
   /** True if I am allowed to vote/retract to start voting right now. */
   canStartVote: boolean;
-  /** Set during the "hunterShot" phase so the UI knows whose shot it is. */
-  hunterShot: { hunterId: string } | null;
+  /** Set during the "day" phase (when not paused) so clients can render the discussion countdown. */
+  dayStartedAt: number | null;
+  /** Set during the "vote" phase so clients can render the voting countdown. */
+  voteStartedAt: number | null;
+  /** Set only while it is my role's night turn so no other player learns which roles exist. */
+  nightStepDeadline: { startedAt: number; durationMs: number } | null;
+  /** Set during the "hunterShot" phase so the UI knows whose shot it is and its start time. */
+  hunterShot: { hunterId: string; shotStartedAt: number | null } | null;
 }

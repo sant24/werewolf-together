@@ -2,8 +2,7 @@
 
 ## Current task
 
-Implementing Werewolf Online roles in 4 phases. Full spec: `docs/ROLES.md` (single source of truth).
-Current phase: **Complete — all 4 phases DONE**.
+playtest, Batch A (UI), Batch C (popups and role reveal)
 
 ## Phases
 - Foundations: DONE (Seer sees exact roles, win checks in order evil → neutral → good, winners list)

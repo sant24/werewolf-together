@@ -6,6 +6,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@ably/pubsub-device";
 import type { GameEvent, GameSettings, PlayerView, Role, RoleConfig, Team } from "@/game/types";
+import { HUNTER_SHOT_TIMEOUT_MS, VOTE_TIMEOUT_MS } from "@/game/engine";
 import {
   CATEGORIES,
   NIGHT_ORDER,
@@ -358,17 +359,32 @@ export default function RoomClient({ code }: { code: string }) {
 
     if (view!.phase === "hunterShot") {
       const hunterId = view!.hunterShot?.hunterId;
+      const countdown = (
+        <Countdown
+          startedAt={view!.hunterShot?.shotStartedAt ?? null}
+          durationMs={HUNTER_SHOT_TIMEOUT_MS}
+          label="Shot ends in"
+        />
+      );
       if (me.id === hunterId) {
         return (
-          <Picker
-            prompt="You were the hunter. Take your last shot:"
-            players={alivePlayers}
-            busy={busy}
-            onPick={(id) => act({ type: "hunterAction", targetId: id })}
-          />
+          <div className="space-y-2">
+            {countdown}
+            <Picker
+              prompt="You were the hunter. Take your last shot:"
+              players={alivePlayers}
+              busy={busy}
+              onPick={(id) => act({ type: "hunterAction", targetId: id })}
+            />
+          </div>
         );
       }
-      return <p className="text-neutral-400">{hunterId ? nameOf(hunterId) : "The hunter"} is taking a last shot…</p>;
+      return (
+        <div className="space-y-1">
+          {countdown}
+          <p className="text-neutral-400">{hunterId ? nameOf(hunterId) : "The hunter"} is taking a last shot…</p>
+        </div>
+      );
     }
 
     if (!me.alive) {
@@ -391,6 +407,13 @@ export default function RoomClient({ code }: { code: string }) {
           const wolfVoteEntries = Object.entries(view!.wolfVotes);
           return (
             <div className="space-y-2">
+              {view!.nightStepDeadline && (
+                <Countdown
+                  startedAt={view!.nightStepDeadline.startedAt}
+                  durationMs={view!.nightStepDeadline.durationMs}
+                  label="Wolf step ends in"
+                />
+              )}
               {view!.wolfTied && (
                 <p className="text-sm text-amber-400">Wolf vote is tied. Re-vote before time runs out.</p>
               )}
@@ -426,12 +449,21 @@ export default function RoomClient({ code }: { code: string }) {
           return view!.hasActed ? (
             <p className="text-neutral-400">You have inspected someone. Waiting for morning…</p>
           ) : (
-            <Picker
-              prompt="Choose someone to inspect:"
-              players={others}
-              busy={busy}
-              onPick={(id) => act({ type: "seerAction", targetId: id })}
-            />
+            <div className="space-y-2">
+              {view!.nightStepDeadline && (
+                <Countdown
+                  startedAt={view!.nightStepDeadline.startedAt}
+                  durationMs={view!.nightStepDeadline.durationMs}
+                  label="Your turn ends in"
+                />
+              )}
+              <Picker
+                prompt="Choose someone to inspect:"
+                players={others}
+                busy={busy}
+                onPick={(id) => act({ type: "seerAction", targetId: id })}
+              />
+            </div>
           );
         }
         if (nightRole === "arsonist") {
@@ -440,6 +472,13 @@ export default function RoomClient({ code }: { code: string }) {
             <p className="text-neutral-400">Done. Waiting for morning…</p>
           ) : (
             <div className="space-y-2">
+              {view!.nightStepDeadline && (
+                <Countdown
+                  startedAt={view!.nightStepDeadline.startedAt}
+                  durationMs={view!.nightStepDeadline.durationMs}
+                  label="Your turn ends in"
+                />
+              )}
               <Picker
                 prompt="Choose someone to douse tonight:"
                 players={dousable}
@@ -463,6 +502,11 @@ export default function RoomClient({ code }: { code: string }) {
     if (view!.phase === "day") {
       return (
         <div className="space-y-3">
+          <Countdown
+            startedAt={view!.dayStartedAt}
+            durationMs={view!.settings.dayDurationSeconds * 1000}
+            label="Discussion ends in"
+          />
           <p className="text-neutral-300">It is daytime. Discuss who the werewolf might be.</p>
           {me.alive && me.role === "arsonist" && view!.myDoused.length > 0 && (
             <button className={primaryButton} disabled={busy} onClick={() => act({ type: "ignite" })}>
@@ -495,6 +539,11 @@ export default function RoomClient({ code }: { code: string }) {
     // vote
     return (
       <div className="space-y-2">
+        <Countdown
+          startedAt={view!.voteStartedAt}
+          durationMs={VOTE_TIMEOUT_MS}
+          label="Voting ends in"
+        />
         <Picker
           prompt="Vote to eliminate someone:"
           players={others}
@@ -841,6 +890,37 @@ function GameSettingsPanel({
         />
       </label>
     </div>
+  );
+}
+
+function Countdown({
+  startedAt,
+  durationMs,
+  label,
+}: {
+  startedAt: number | null;
+  durationMs: number;
+  label: string;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (startedAt === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [startedAt, durationMs]);
+
+  if (startedAt === null) return null;
+  const remainingSeconds = Math.ceil(Math.max(0, startedAt + durationMs - now) / 1000);
+  const minutes = Math.floor(remainingSeconds / 60);
+  const seconds = remainingSeconds % 60;
+  const formatted = `${minutes}:${seconds.toString().padStart(2, "0")}`;
+
+  return (
+    <p className={`text-sm font-mono tabular-nums ${remainingSeconds <= 10 ? "text-amber-400" : "text-neutral-400"}`}>
+      {label}: {formatted}
+    </p>
   );
 }
 
