@@ -1,4 +1,5 @@
 import type { Category, Role, RoleConfig, RoleDefinition } from "../types";
+import { arsonist } from "./arsonist";
 import { detective } from "./detective";
 import { hitman } from "./hitman";
 import { hunter } from "./hunter";
@@ -17,6 +18,7 @@ import { werewolf } from "./werewolf";
 const DEFINITIONS: RoleDefinition[] = [
   werewolf,
   stalker,
+  arsonist,
   seer,
   hunter,
   detective,
@@ -46,7 +48,7 @@ export const CATEGORIES: { id: Category; label: string }[] = [
  * A role is skipped automatically when none of its players are alive, and roles without a
  * night ability (villager, hunter) are not listed.
  */
-export const NIGHT_ORDER: Role[] = ["werewolf", "seer"];
+export const NIGHT_ORDER: Role[] = ["werewolf", "seer", "arsonist"];
 
 export const categoryOf = (role: Role): Category => ROLE_INFO[role].category;
 
@@ -87,6 +89,7 @@ export function configProblem(playerCount: number, config: RoleConfig): string |
   if (total !== playerCount) {
     return `Roles add up to ${total}, but there are ${playerCount} players`;
   }
+  if (config.arsonist > 1) return "At most 1 Arsonist is allowed";
   const killers = categoryTotal(config, "evil") + categoryTotal(config, "neutralKiller");
   if (killers < 1) return "Add at least 1 evil or neutral killer role";
   // If everyone were in the wolf pack there would be nobody left to kill and the night could never end.

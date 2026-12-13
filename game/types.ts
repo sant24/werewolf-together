@@ -5,20 +5,22 @@ export type Role =
   | "hunter"
   | "detective"
   | "stalker"
+  | "arsonist"
   | "jester"
   | "hitman"
   | "survivor";
 export type Phase = "lobby" | "night" | "day" | "vote" | "hunterShot" | "ended";
 /**
- * Who a game can end for. "good" and "evil" are the teams; "neutral" means a neutral player
- * (Jester, Hitman) completed their goal and the host chose to end the game when that happens.
+ * Who a game can end for. "good", "evil", and "arsonist" are the competing sides; "neutral"
+ * means a neutral player (Jester, Hitman) completed their goal and the host chose to end the
+ * game when that happens.
  */
-export type Team = "good" | "evil" | "neutral";
+export type Team = "good" | "evil" | "arsonist" | "neutral";
 
 export type Rng = () => number;
 
 /** How a player died. Role hooks use this (the Jester only wins if the cause is "vote"). */
-export type DeathCause = "night" | "vote" | "hunter" | "guess";
+export type DeathCause = "night" | "vote" | "hunter" | "guess" | "ignite";
 
 /** Host settings that are not role counts. */
 export interface GameSettings {
@@ -79,6 +81,7 @@ export interface NightState {
   step: number;
   wolfVotes: Record<string, string>; // werewolf id -> target id
   seerTargets: Record<string, string>; // seer id -> the player they inspected
+  arsonistTargets: Record<string, string | null>; // arsonist id -> doused target id, or null if skipped
 }
 
 /** The four groups roles are sorted into in the lobby. */
@@ -109,6 +112,7 @@ export interface GameState {
   settings: GameSettings;
   hitmanTargets: Record<string, string>; // Hitman id -> the player they must get voted out
   neutralWinners: string[]; // Jester/Hitman players who have completed their goal
+  doused: string[]; // player ids currently doused by the Arsonist (server-only, private)
   guesses: Record<string, number>; // player id -> banked guesses (uncapped)
   evilKills: number; // successful nightly wolf-pack kills (every 2 grants Stalkers +1 guess)
   dayGrantRound: number; // highest round whose Detective day-grant check already ran
@@ -125,6 +129,8 @@ export type Action =
   | { type: "returnToLobby"; playerId: string } // host only, after the game has ended
   | { type: "wolfVote"; playerId: string; targetId: string }
   | { type: "seerAction"; playerId: string; targetId: string }
+  | { type: "douse"; playerId: string; targetId: string | null }
+  | { type: "ignite"; playerId: string }
   | { type: "hunterAction"; playerId: string; targetId: string } // the dead hunter's shot
   | { type: "guess"; playerId: string; targetId: string; role: Role }
   | { type: "startVote"; playerId: string }
@@ -148,7 +154,9 @@ export type GameEvent =
   | { type: "night_turn"; to: string } // private: your role's turn to act has begun
   | { type: "returned_to_lobby"; to: "all" }
   | { type: "seer_result"; to: string; targetId: string; role: Role } // the seer sees the exact role
+  | { type: "doused"; to: string; targetId: string } // private: Arsonist doused a player
   | { type: "night_result"; to: "all"; killedId: string | null }
+  | { type: "ignite_result"; to: "all"; killedIds: string[] }
   | { type: "hunter_died"; to: "all"; hunterId: string }
   | { type: "hunter_shot"; to: "all"; hunterId: string; targetId: string }
   | { type: "guess_result"; to: "all"; guesserId: string; targetId: string; guessedRole: Role; correct: true }
@@ -186,6 +194,8 @@ export interface PlayerView {
   myGoalDone: boolean;
   /** How many banked guesses I have right now. */
   myGuesses: number;
+  /** If I am an Arsonist: living player ids currently doused. Empty for everyone else. */
+  myDoused: string[];
   /** Set during the "hunterShot" phase so the UI knows whose shot it is. */
   hunterShot: { hunterId: string } | null;
 }

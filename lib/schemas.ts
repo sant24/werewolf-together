@@ -41,6 +41,8 @@ export const actionSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("startVote") }),
   z.object({ type: z.literal("wolfVote"), targetId }),
   z.object({ type: z.literal("seerAction"), targetId }),
+  z.object({ type: z.literal("douse"), targetId: targetId.nullable() }),
+  z.object({ type: z.literal("ignite") }),
   z.object({ type: z.literal("hunterAction"), targetId }),
   z.object({ type: z.literal("guess"), targetId, role: roleSchema }),
   z.object({ type: z.literal("vote"), targetId }),

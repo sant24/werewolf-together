@@ -27,11 +27,18 @@ EVIL
   can guess teammates (not yourself), banking uncapped.
 
 NEUTRAL KILLER
-- Arsonist: douse one player at night (every 2 days); ignite during the
-  day (ends when voting starts), killing all doused players at once.
-  Doused players are not told, the game tracks the list privately. A
-  doused player who dies another way is removed from the list. No way to
-  learn who the wolves are.
+- Arsonist: at most 1 per game. Douse one living player at night on
+  Night 1, then every 2nd night (1, 3, 5, ...); unused douses do not
+  bank. Cannot douse yourself or a dead player; dousing an already-doused
+  player is rejected and not spent. Ignite during the day only (never
+  during voting or the Hunter pause); requires at least one living doused
+  player, kills all living doused players at once, and clears the doused
+  list afterward. Doused players are not told, the game tracks the list
+  privately. A doused player who dies another way is removed from the
+  list. Ignite counts as "any other way" for neutrals (an ignited Jester
+  does not win; a Hitman whose target is ignited becomes a Survivor), a
+  Hunter killed by ignite still shoots, and ignite kills do not count
+  toward Stalker guesses. No way to learn who the wolves are.
 
 NEUTRAL
 - Jester: wins only by being voted out in a meeting
@@ -53,10 +60,12 @@ WIN CHECK ORDER: evil -> neutral -> good (first match wins)
   count >= all other living players
 - Good: all killing roles outside the good team are eliminated
   (Werewolf-type roles including Stalker, plus Arsonist)
-- Special case: exactly 1 wolf and 1 Arsonist left means no instant win.
-  Go to day/voting. If the wolf was doused, the Arsonist ignites and
-  wins. Otherwise a tie vote and then night, where the wolf kills the
-  Arsonist and wins.
+- Special case: applies only when the only living players are exactly 1
+  wolf-pack member (Werewolf or Stalker) and the Arsonist. In that state,
+  neither the evil win nor the Arsonist win triggers, even though both
+  would match on count. Go to day/voting. If the wolf was doused, the
+  Arsonist ignites and wins. Otherwise a tie vote and then night, where
+  the wolf kills the Arsonist and wins.
 - Jester and Hitman win on completing their goal. Whether the game then
   ends is a host setting: endGameOnNeutralWin (suggested default: false).
   If endGameOnNeutralWin is false, the neutral win is revealed only at game end.

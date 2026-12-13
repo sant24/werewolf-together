@@ -22,6 +22,8 @@ export type ClientAction =
   | { type: "returnToLobby" }
   | { type: "leave" }
   | { type: "startVote" }
+  | { type: "ignite" }
+  | { type: "douse"; targetId: string | null }
   | { type: "guess"; targetId: string; role: Role }
   | { type: "wolfVote" | "seerAction" | "hunterAction" | "vote"; targetId: string };
 

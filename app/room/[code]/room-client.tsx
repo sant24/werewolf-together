@@ -38,6 +38,7 @@ const MAX_PER_ROLE = 20; // keep in sync with MAX_PLAYERS in game/engine.ts
 function winnerText(winner: Team | null, winners: string[] = []): string {
   if (winner === "good") return "The good team wins!";
   if (winner === "evil") return "The evil team wins!";
+  if (winner === "arsonist") return "The Arsonist wins!";
   return winners.length > 1 ? "Neutral players win!" : "A neutral player wins!";
 }
 
@@ -64,6 +65,12 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
       return event.killedId ? `${nameOf(event.killedId)} was killed in the night` : "Nobody died last night";
     case "seer_result":
       return `You inspected ${nameOf(event.targetId)}: ${ROLE_LABEL[event.role]}`;
+    case "doused":
+      return `You doused ${nameOf(event.targetId)}`;
+    case "ignite_result":
+      return event.killedIds.length > 0
+        ? `${event.killedIds.map(nameOf).join(", ")} died in a fire`
+        : "Nothing burned";
     case "hunter_died":
       return `${nameOf(event.hunterId)} was the hunter and takes one last shot`;
     case "hunter_shot":
@@ -407,6 +414,28 @@ export default function RoomClient({ code }: { code: string }) {
             />
           );
         }
+        if (nightRole === "arsonist") {
+          const dousable = others.filter((p) => !view!.myDoused.includes(p.id));
+          return view!.hasActed ? (
+            <p className="text-neutral-400">Done. Waiting for morning…</p>
+          ) : (
+            <div className="space-y-2">
+              <Picker
+                prompt="Choose someone to douse tonight:"
+                players={dousable}
+                busy={busy}
+                onPick={(id) => act({ type: "douse", targetId: id })}
+              />
+              <button
+                className={secondaryButton}
+                disabled={busy}
+                onClick={() => act({ type: "douse", targetId: null })}
+              >
+                Skip dousing tonight
+              </button>
+            </div>
+          );
+        }
       }
       return <p className="text-neutral-400">Night falls. Stay quiet until morning…</p>;
     }
@@ -416,6 +445,11 @@ export default function RoomClient({ code }: { code: string }) {
       return (
         <div className="space-y-3">
           <p className="text-neutral-300">It is daytime. Discuss who the werewolf might be.</p>
+          {me.alive && me.role === "arsonist" && view!.myDoused.length > 0 && (
+            <button className={primaryButton} disabled={busy} onClick={() => act({ type: "ignite" })}>
+              Ignite ({view!.myDoused.length})
+            </button>
+          )}
           {me.alive && view!.myGuesses > 0 && others.length > 0 && (
             <GuessPanel
               guessesLeft={view!.myGuesses}
@@ -489,6 +523,11 @@ export default function RoomClient({ code }: { code: string }) {
               {me.alive && ROLE_INFO[me.role].canGuess && (
                 <p className="text-sm">
                   Banked guesses: <strong>{view.myGuesses}</strong>
+                </p>
+              )}
+              {me.role === "arsonist" && (
+                <p className="text-sm">
+                  Doused: <strong>{view.myDoused.length > 0 ? view.myDoused.map(nameOf).join(", ") : "None"}</strong>
                 </p>
               )}
               {view.myGoalDone && <p className="text-sm text-green-400">You have completed your goal.</p>}
@@ -624,7 +663,7 @@ function RoleSettings({
                     <span className="w-6 text-center">{effective[role]}</span>
                     <button
                       className={stepButton}
-                      disabled={busy || effective[role] >= MAX_PER_ROLE}
+                      disabled={busy || effective[role] >= (role === "arsonist" ? 1 : MAX_PER_ROLE)}
                       onClick={() => setCount(role, effective[role] + 1)}
                     >
                       +

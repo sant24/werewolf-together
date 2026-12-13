@@ -64,6 +64,7 @@ export function createGame(code: string, hostId: string, hostName: string): Game
     settings: { endGameOnNeutralWin: false },
     hitmanTargets: {},
     neutralWinners: [],
+    doused: [],
     guesses: {},
     evilKills: 0,
     dayGrantRound: 0,
@@ -83,6 +84,7 @@ export function normalizeState(raw: GameState): GameState {
       step: raw.nightState?.step ?? 0,
       wolfVotes: raw.nightState?.wolfVotes ?? {},
       seerTargets: raw.nightState?.seerTargets ?? {},
+      arsonistTargets: raw.nightState?.arsonistTargets ?? {},
     },
     votes: raw.votes ?? {},
     hunterShot: raw.hunterShot ?? null,
@@ -92,6 +94,7 @@ export function normalizeState(raw: GameState): GameState {
     },
     hitmanTargets: raw.hitmanTargets ?? {},
     neutralWinners: raw.neutralWinners ?? [],
+    doused: Array.isArray(raw.doused) ? raw.doused : [],
     guesses: raw.guesses ?? {},
     evilKills: typeof raw.evilKills === "number" && Number.isFinite(raw.evilKills) ? raw.evilKills : 0,
     dayGrantRound:
@@ -138,6 +141,12 @@ export function transition(
       break;
     case "seerAction":
       seerInspect(next, action, events, rng);
+      break;
+    case "douse":
+      arsonistDouse(next, action, events, rng);
+      break;
+    case "ignite":
+      arsonistIgnite(next, action, events, rng);
       break;
     case "hunterAction":
       hunterShoot(next, action, events, rng);
@@ -199,6 +208,7 @@ function returnToLobby(s: GameState, a: OF<"returnToLobby">, events: GameEvent[]
   s.winners = [];
   s.hitmanTargets = {};
   s.neutralWinners = [];
+  s.doused = [];
   s.guesses = {};
   s.evilKills = 0;
   s.dayGrantRound = 0;
@@ -251,6 +261,7 @@ function start(s: GameState, a: OF<"start">, events: GameEvent[], rng: Rng) {
 
   s.hitmanTargets = {};
   s.neutralWinners = [];
+  s.doused = [];
   s.guesses = {};
   s.evilKills = 0;
   s.dayGrantRound = 0;
@@ -325,6 +336,30 @@ function seerInspect(s: GameState, a: OF<"seerAction">, events: GameEvent[], rng
   advanceNight(s, events, rng);
 }
 
+function arsonistDouse(s: GameState, a: OF<"douse">, events: GameEvent[], rng: Rng) {
+  nightActor(s, a.playerId, "arsonist");
+  if (s.round % 2 === 0) fail("You can only douse on odd nights");
+  if (Object.prototype.hasOwnProperty.call(s.nightState.arsonistTargets, a.playerId)) {
+    fail("You already acted tonight");
+  }
+  s.doused ??= [];
+
+  if (a.targetId === null) {
+    s.nightState.arsonistTargets[a.playerId] = null;
+    advanceNight(s, events, rng);
+    return;
+  }
+
+  const target = requireTarget(s, a.targetId);
+  if (target.id === a.playerId) fail("You cannot douse yourself");
+  if (s.doused.includes(target.id)) fail("That player is already doused");
+
+  s.nightState.arsonistTargets[a.playerId] = target.id;
+  s.doused.push(target.id);
+  events.push({ type: "doused", to: a.playerId, targetId: target.id });
+  advanceNight(s, events, rng);
+}
+
 /** Living players acting during `role`'s night turn (wolf-pack roles share the werewolf turn). */
 function nightActors(s: GameState, role: Role): Player[] {
   return role === "werewolf"
@@ -368,7 +403,7 @@ function resolveNight(s: GameState, events: GameEvent[], rng: Rng) {
   if (killed) recordEvilKill(s);
   events.push({ type: "night_result", to: "all", killedId: killed ? victimId : null });
 
-  afterDeath(s, events, killed ? victimId : null, "day", rng);
+  afterDeaths(s, events, killed && victimId ? [victimId] : [], "day", rng);
 }
 
 // ---------------------------------------------------------------------------
@@ -376,22 +411,26 @@ function resolveNight(s: GameState, events: GameEvent[], rng: Rng) {
 // ---------------------------------------------------------------------------
 
 /**
- * Called after someone dies (night kill or vote). If the dead player is the hunter, the game
- * pauses in the "hunterShot" phase. Otherwise the game continues straight away.
+ * Called after one or more players die (night kill, vote, guess, or ignite). If any dead
+ * player is a hunter, the game pauses in "hunterShot" and resolves their shots one by one.
  */
-function afterDeath(
+function afterDeaths(
   s: GameState,
   events: GameEvent[],
-  deadId: string | null,
+  deadIds: string[],
   next: "day" | "night",
   rng: Rng,
 ) {
-  const dead = deadId ? s.players.find((p) => p.id === deadId) : undefined;
-  if (dead?.role && ROLE_INFO[dead.role].shootsOnDeath) {
-    // No win check yet: the hunter's shot can still change the outcome.
+  const deadSet = new Set(deadIds);
+  const hunterIds = s.players
+    .filter((p) => deadSet.has(p.id) && p.role && ROLE_INFO[p.role].shootsOnDeath)
+    .map((p) => p.id);
+
+  if (hunterIds.length > 0 && s.players.some((p) => p.alive)) {
+    // No win check yet: the hunter shots can still change the outcome.
     s.phase = "hunterShot";
-    s.hunterShot = { hunterIds: [dead.id], next };
-    events.push({ type: "hunter_died", to: "all", hunterId: dead.id });
+    s.hunterShot = { hunterIds, next };
+    for (const hunterId of hunterIds) events.push({ type: "hunter_died", to: "all", hunterId });
     return;
   }
   proceed(s, events, next, rng);
@@ -445,7 +484,7 @@ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], r
     pending.hunterIds.push(target.id);
     events.push({ type: "hunter_died", to: "all", hunterId: target.id });
   }
-  if (pending.hunterIds.length > 0) return; // the next dead hunter shoots
+  if (pending.hunterIds.length > 0 && s.players.some((p) => p.alive)) return; // the next dead hunter shoots
 
   s.hunterShot = null;
   proceed(s, events, pending.next, rng);
@@ -454,6 +493,25 @@ function hunterShoot(s: GameState, a: OF<"hunterAction">, events: GameEvent[], r
 // ---------------------------------------------------------------------------
 // Day and vote
 // ---------------------------------------------------------------------------
+
+/** Arsonist ignites during the day, killing all living doused players at once and clearing doused. */
+function arsonistIgnite(s: GameState, a: OF<"ignite">, events: GameEvent[], rng: Rng) {
+  if (s.phase !== "day") fail("You can only ignite during the day");
+  const actor = requireAlive(s, a.playerId);
+  if (actor.role !== "arsonist") fail("Only the arsonist can ignite");
+  s.doused ??= [];
+
+  const livingDoused = s.doused.filter((id) => s.players.some((p) => p.id === id && p.alive));
+  if (livingDoused.length === 0) fail("Nobody living is doused");
+
+  s.doused = [];
+  const killedIds: string[] = [];
+  for (const id of livingDoused) {
+    if (killPlayer(s, id, "ignite", events, rng)) killedIds.push(id);
+  }
+  events.push({ type: "ignite_result", to: "all", killedIds });
+  afterDeaths(s, events, killedIds, "day", rng);
+}
 
 /** Guesser (Detective or Stalker) guesses a living player's exact role during the day. */
 function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng) {
@@ -480,7 +538,7 @@ function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng) {
       guessedRole: a.role,
       correct: true,
     });
-    afterDeath(s, events, target.id, "day", rng);
+    afterDeaths(s, events, [target.id], "day", rng);
   } else {
     events.push({
       type: "guess_result",
@@ -522,7 +580,7 @@ function vote(s: GameState, a: OF<"vote">, events: GameEvent[], rng: Rng) {
   if (eliminatedId) killPlayer(s, eliminatedId, "vote", events, rng);
   events.push({ type: "vote_result", to: "all", eliminatedId, tally: counts });
 
-  afterDeath(s, events, eliminatedId, "night", rng);
+  afterDeaths(s, events, eliminatedId ? [eliminatedId] : [], "night", rng);
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +652,7 @@ export function viewFor(state: GameState, viewerId: string): PlayerView {
     myTargetId: (me?.role === "hitman" ? s.hitmanTargets?.[me.id] : undefined) ?? null,
     myGoalDone: !!me && (s.neutralWinners ?? []).includes(me.id),
     myGuesses: me?.alive ? (s.guesses?.[me.id] ?? 0) : 0,
+    myDoused: me?.role === "arsonist" ? [...s.doused] : [],
     hunterShot: s.hunterShot ? { hunterId: s.hunterShot.hunterIds[0] } : null,
   };
 }
@@ -603,7 +662,7 @@ export function viewFor(state: GameState, viewerId: string): PlayerView {
 // ---------------------------------------------------------------------------
 
 function emptyNight(): NightState {
-  return { step: 0, wolfVotes: {}, seerTargets: {} };
+  return { step: 0, wolfVotes: {}, seerTargets: {}, arsonistTargets: {} };
 }
 
 function cleanName(raw: string): string {

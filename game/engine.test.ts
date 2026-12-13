@@ -9,6 +9,7 @@ const rng = () => 0; // deterministic
 const NO_ROLES: RoleConfig = {
   werewolf: 0,
   stalker: 0,
+  arsonist: 0,
   seer: 0,
   hunter: 0,
   detective: 0,
@@ -275,14 +276,14 @@ describe("night", () => {
 });
 
 describe("night order", () => {
-  // These tests assume NIGHT_ORDER is ["werewolf", "seer"]. If you reorder it, update them.
+  // These tests assume NIGHT_ORDER is ["werewolf", "seer", "arsonist"]. If you reorder it, update them.
   it("lets only the role whose turn it is act", () => {
     let s = startedGame(4);
     const wolf = idOf(s, "werewolf");
     const seer = idOf(s, "seer");
     const villager = idOf(s, "villager");
 
-    expect(NIGHT_ORDER).toEqual(["werewolf", "seer"]);
+    expect(NIGHT_ORDER).toEqual(["werewolf", "seer", "arsonist"]);
     expect(() => step(s, { type: "seerAction", playerId: seer, targetId: wolf })).toThrow(/turn/);
     expect(viewFor(s, wolf).myNightTurn).toBe(true);
     expect(viewFor(s, seer).myNightTurn).toBe(false);
@@ -1321,6 +1322,380 @@ describe("guessers", () => {
   });
 });
 
+describe("arsonist", () => {
+  const full = (c: Partial<RoleConfig>): RoleConfig => ({ ...NO_ROLES, ...c });
+
+  function tieVoteToNight(s: GameState): GameState {
+    const v = openVote(s);
+    const living = v.players.filter((p) => p.alive);
+    for (let i = 0; i < living.length; i++) {
+      v.votes[living[i].id] = living[(i + 1) % living.length].id;
+    }
+    const last = living[living.length - 1];
+    delete v.votes[last.id];
+    return step(v, { type: "vote", playerId: last.id, targetId: living[0].id }).state;
+  }
+
+  function wolfVotes(s: GameState, targetId: string): GameState {
+    const pack = s.players.filter((p) => p.alive && (p.role === "werewolf" || p.role === "stalker"));
+    for (const p of pack) s = step(s, { type: "wolfVote", playerId: p.id, targetId }).state;
+    return s;
+  }
+
+  it("enforces at most 1 Arsonist in lobby config", () => {
+    expect(configProblem(5, full({ arsonist: 2, villager: 3 }))).toMatch(/At most 1 Arsonist/);
+    expect(configProblem(5, full({ arsonist: 1, villager: 4 }))).toBeNull();
+  });
+
+  it("douses on odd nights (1, 3, 5...), skips even nights, allows skipping, and never banks douses", () => {
+    let s = startedWith(6, full({ werewolf: 1, arsonist: 1, villager: 4 }));
+    const wolf = idOf(s, "werewolf");
+    const arso = idOf(s, "arsonist");
+    const [v0, v1, v2, v3] = [
+      idOf(s, "villager", 0),
+      idOf(s, "villager", 1),
+      idOf(s, "villager", 2),
+      idOf(s, "villager", 3),
+    ];
+
+    // Night 1 (odd): wolf votes v0, then Arsonist gets turn and douses v1
+    s = wolfVotes(s, v0);
+    expect(s.phase).toBe("night");
+    expect(viewFor(s, arso).myNightTurn).toBe(true);
+    const douse1 = step(s, { type: "douse", playerId: arso, targetId: v1 });
+    s = douse1.state;
+    expect(s.phase).toBe("day");
+    expect(s.doused).toEqual([v1]);
+    expect(viewFor(s, arso).myDoused).toEqual([v1]);
+    // Private doused event only to Arsonist; non-Arsonists see myDoused: [] and no wolf info leaked
+    expect(douse1.events.find((e) => e.type === "doused")).toEqual({ type: "doused", to: arso, targetId: v1 });
+    expect(viewFor(s, wolf).myDoused).toEqual([]);
+    expect(viewFor(s, v1).myDoused).toEqual([]);
+    expect(viewFor(s, arso).players.find((p) => p.id === wolf)?.role).toBeNull();
+
+    // Night 2 (even): wolf kills v2 -> night ends immediately, Arsonist turn is skipped (no douse)
+    s = tieVoteToNight(s);
+    expect(s.round).toBe(2);
+    expect(() => step(s, { type: "douse", playerId: arso, targetId: v3 })).toThrow(/turn|odd/);
+    const night2 = step(s, { type: "wolfVote", playerId: wolf, targetId: v2 });
+    s = night2.state;
+    expect(s.phase).toBe("day");
+    expect(night2.events.some((e) => e.type === "night_turn" && e.to === arso)).toBe(false);
+    expect(() => step(s, { type: "douse", playerId: arso, targetId: v3 })).toThrow(/not night/);
+
+    // Night 3 (odd): wolf kills v3, Arsonist skips dousing (still no banking into Night 4)
+    s = tieVoteToNight(s);
+    expect(s.round).toBe(3);
+    s = wolfVotes(s, v3);
+    expect(s.phase).toBe("night");
+    expect(viewFor(s, arso).myNightTurn).toBe(true);
+    s = step(s, { type: "douse", playerId: arso, targetId: null }).state;
+    expect(s.phase).toBe("day");
+    expect(s.doused).toEqual([v1]); // skipped Night 3, did not bank
+  });
+
+  it("keeps the Arsonist night step indistinguishable to non-Arsonists and hides wolf votes/identities", () => {
+    let s = startedWith(5, full({ werewolf: 1, seer: 1, arsonist: 1, villager: 2 }));
+    const wolf = idOf(s, "werewolf");
+    const seer = idOf(s, "seer");
+    const arso = idOf(s, "arsonist");
+    const v0 = idOf(s, "villager", 0);
+    const v1 = idOf(s, "villager", 1);
+
+    const wRes = step(s, { type: "wolfVote", playerId: wolf, targetId: v0 });
+    expect(wRes.events).toEqual([{ type: "night_turn", to: seer }]);
+    const sRes = step(wRes.state, { type: "seerAction", playerId: seer, targetId: v1 });
+    // Only the Arsonist gets the private night_turn; no public event announces the Arsonist step
+    expect(sRes.events.filter((e) => e.to === "all")).toEqual([]);
+    expect(sRes.events.filter((e) => e.type === "night_turn")).toEqual([{ type: "night_turn", to: arso }]);
+
+    // Arsonist view contains no wolf votes or wolf identity
+    const arsoView = viewFor(sRes.state, arso);
+    expect(arsoView.players.find((p) => p.id === wolf)?.role).toBeNull();
+    expect("nightState" in arsoView).toBe(false);
+
+    // Wolf and villager views expose no doused list
+    expect(viewFor(sRes.state, wolf).myDoused).toEqual([]);
+    expect(viewFor(sRes.state, v1).myDoused).toEqual([]);
+  });
+
+  it("rejects dousing self, dead players, or already-doused players without spending the douse", () => {
+    let s = startedWith(6, full({ werewolf: 1, arsonist: 1, villager: 4 }));
+    const wolf = idOf(s, "werewolf");
+    const arso = idOf(s, "arsonist");
+    const [v0, v1, v2] = [idOf(s, "villager", 0), idOf(s, "villager", 1), idOf(s, "villager", 2)];
+
+    s = wolfVotes(s, v0);
+    expect(() => step(s, { type: "douse", playerId: arso, targetId: arso })).toThrow(/yourself/);
+    expect(viewFor(s, arso).hasActed).toBe(false);
+
+    s = step(s, { type: "douse", playerId: arso, targetId: v1 }).state;
+    s = tieVoteToNight(s); // Night 2 (even)
+    s = wolfVotes(s, v2); // kills v2
+    s = tieVoteToNight(s); // Night 3 (odd)
+    const v3 = idOf(s, "villager", 1); // alive villager other than v1
+    s = wolfVotes(s, v3); // wolf targets v3 (will die when Night 3 resolves)
+
+    // Self, dead (v0), and already-doused (v1) all rejected without spending Night 3 douse
+    expect(() => step(s, { type: "douse", playerId: arso, targetId: arso })).toThrow(/yourself/);
+    expect(() => step(s, { type: "douse", playerId: arso, targetId: v0 })).toThrow(/Target is dead/);
+    expect(() => step(s, { type: "douse", playerId: arso, targetId: v1 })).toThrow(/already doused/);
+    expect(s.phase).toBe("night");
+    expect(viewFor(s, arso).hasActed).toBe(false);
+
+    // Can still douse wolf (living and undoused, and not the wolf's kill target)
+    s = step(s, { type: "douse", playerId: arso, targetId: wolf }).state;
+    expect(s.phase).toBe("day");
+    expect(s.doused).toContain(wolf);
+  });
+
+  it("removes a doused player from the doused list if they die another way, and skips odd night if all living targets are doused", () => {
+    let s = startedWith(5, full({ werewolf: 1, arsonist: 1, villager: 3 }));
+    const wolf = idOf(s, "werewolf");
+    const arso = idOf(s, "arsonist");
+    const [v0, v1, v2] = [idOf(s, "villager", 0), idOf(s, "villager", 1), idOf(s, "villager", 2)];
+
+    // Night 1: wolf kills v0, Arsonist douses v1
+    s = wolfVotes(s, v0);
+    s = step(s, { type: "douse", playerId: arso, targetId: v1 }).state;
+    expect(s.doused).toEqual([v1]);
+
+    // Day 1 vote eliminates v1 -> removed from doused list
+    s = everyoneVotes(openVote(s), v1, wolf);
+    expect(s.doused).toEqual([]);
+    expect(viewFor(s, arso).myDoused).toEqual([]);
+
+    // Night 2 (even): wolf kills v2 -> 2 alive: wolf + arsonist (standoff!) -> Day 2
+    expect(s.round).toBe(2);
+    s = wolfVotes(s, v2);
+    expect(s.phase).toBe("day");
+    // Cannot ignite with empty doused list
+    expect(() => step(s, { type: "ignite", playerId: arso })).toThrow(/Nobody living/);
+
+    // Also test Night 1 same-night wolf kill removing doused target (if doused earlier):
+    let s2 = startedWith(4, full({ werewolf: 1, arsonist: 1, villager: 2 }));
+    const w2 = idOf(s2, "werewolf");
+    const a2 = idOf(s2, "arsonist");
+    const [u0, u1] = [idOf(s2, "villager", 0), idOf(s2, "villager", 1)];
+    // Night 1: wolf kills u0, arso douses w2
+    s2 = wolfVotes(s2, u0);
+    s2 = step(s2, { type: "douse", playerId: a2, targetId: w2 }).state;
+    // Day 1 tie -> Night 2: wolf kills u1 -> 2 alive (w2 + a2), w2 is already doused!
+    s2 = tieVoteToNight(s2);
+    s2 = wolfVotes(s2, u1);
+    expect(s2.phase).toBe("day");
+    expect(s2.doused).toEqual([w2]);
+    // Day 2 tie -> Night 3 (odd): only living non-self target is w2, who is already doused -> night ends cleanly!
+    s2 = tieVoteToNight(s2);
+    expect(s2.round).toBe(3);
+    s2 = step(s2, { type: "wolfVote", playerId: w2, targetId: a2 }).state;
+    expect(s2.phase).toBe("ended");
+    expect(s2.winner).toBe("evil");
+  });
+
+  it("handles the full 1 wolf + 1 Arsonist standoff (doused wolf -> ignite -> Arsonist wins; undoused -> tie -> wolf kills & wins) and standoff voting", () => {
+    // Path A: wolf is doused before reaching 1v1 standoff -> Day 2 Arsonist ignites and wins
+    let s1 = startedWith(4, full({ werewolf: 1, arsonist: 1, villager: 2 }));
+    const w1 = idOf(s1, "werewolf");
+    const a1 = idOf(s1, "arsonist");
+    const [v0, v1] = [idOf(s1, "villager", 0), idOf(s1, "villager", 1)];
+    s1 = wolfVotes(s1, v0);
+    s1 = step(s1, { type: "douse", playerId: a1, targetId: w1 }).state;
+    s1 = tieVoteToNight(s1);
+    s1 = wolfVotes(s1, v1); // 2 alive: w1 + a1 -> standoff!
+    expect(s1.phase).toBe("day");
+    expect(s1.winner).toBeNull();
+
+    const ignited = step(s1, { type: "ignite", playerId: a1 });
+    expect(ignited.state.phase).toBe("ended");
+    expect(ignited.state.winner).toBe("arsonist");
+    expect(ignited.state.winners).toEqual([a1]);
+    expect(ignited.state.doused).toEqual([]);
+    expect(ignited.events.find((e) => e.type === "ignite_result")).toEqual({
+      type: "ignite_result",
+      to: "all",
+      killedIds: [w1],
+    });
+
+    // Path B: wolf is NOT doused -> standoff voting (0-0, 1-0 stay in vote; 1-1 tie goes to night -> wolf kills & wins)
+    let s2 = startedWith(4, full({ werewolf: 1, arsonist: 1, villager: 2 }));
+    const w2 = idOf(s2, "werewolf");
+    const a2 = idOf(s2, "arsonist");
+    const [u0, u1] = [idOf(s2, "villager", 0), idOf(s2, "villager", 1)];
+    s2 = wolfVotes(s2, u0);
+    s2 = step(s2, { type: "douse", playerId: a2, targetId: u1 }).state;
+    s2 = tieVoteToNight(s2);
+    s2 = wolfVotes(s2, u1); // u1 killed Night 2 -> 2 alive: w2 + a2 -> Day 2 standoff!
+    expect(s2.phase).toBe("day");
+    expect(s2.winner).toBeNull();
+
+    // 0-0 vote: openVote starts in "vote"
+    const v00 = openVote(s2);
+    expect(v00.phase).toBe("vote");
+
+    // 1-0 vote: still waiting on the other player, stays in "vote"
+    const v10 = step(v00, { type: "vote", playerId: w2, targetId: a2 }).state;
+    expect(v10.phase).toBe("vote");
+
+    // 1-1 tie vote: nobody voted out, goes to Night 3 (odd) -> wolf votes Arsonist, Arsonist acts/skips -> wolf kill resolves first and Evil wins
+    const afterTie = step(v10, { type: "vote", playerId: a2, targetId: w2 }).state;
+    expect(afterTie.phase).toBe("night");
+    const afterWolf = step(afterTie, { type: "wolfVote", playerId: w2, targetId: a2 }).state;
+    const ended = step(afterWolf, { type: "douse", playerId: a2, targetId: null }).state;
+    expect(ended.phase).toBe("ended");
+    expect(ended.winner).toBe("evil");
+    expect(ended.winners).toEqual([w2]);
+  });
+
+  it("applies the standoff special case when the wolf is a Stalker", () => {
+    let s = startedWith(4, full({ stalker: 1, arsonist: 1, villager: 2 }));
+    const stalker = idOf(s, "stalker");
+    const arso = idOf(s, "arsonist");
+    const [v0, v1] = [idOf(s, "villager", 0), idOf(s, "villager", 1)];
+
+    // Night 1: Stalker kills v0, Arsonist douses v1; Day 1 tie; Night 2: Stalker kills v1 -> Day 2 standoff
+    s = wolfVotes(s, v0);
+    s = step(s, { type: "douse", playerId: arso, targetId: v1 }).state;
+    s = tieVoteToNight(s);
+    s = wolfVotes(s, v1); // 2 alive: stalker + arso -> Day 2 standoff!
+    expect(s.phase).toBe("day");
+    expect(s.winner).toBeNull();
+
+    // Undoused Stalker ties -> Night 3 (odd) -> Stalker kills Arsonist -> Evil wins
+    const night3 = tieVoteToNight(s);
+    expect(night3.phase).toBe("night");
+    const afterStalker = step(night3, { type: "wolfVote", playerId: stalker, targetId: arso }).state;
+    const ended = step(afterStalker, { type: "douse", playerId: arso, targetId: null }).state;
+    expect(ended.phase).toBe("ended");
+    expect(ended.winner).toBe("evil");
+    expect(ended.winners).toEqual([stalker]);
+  });
+
+  it("resolves wolf kill before Arsonist douse in an odd-night standoff", () => {
+    let sOdd = startedWith(4, full({ werewolf: 1, arsonist: 1, villager: 2 }));
+    const w = idOf(sOdd, "werewolf");
+    const a = idOf(sOdd, "arsonist");
+    const [u0, u1] = [idOf(sOdd, "villager", 0), idOf(sOdd, "villager", 1)];
+    sOdd = wolfVotes(sOdd, u0);
+    sOdd = step(sOdd, { type: "douse", playerId: a, targetId: u1 }).state;
+    sOdd = tieVoteToNight(sOdd); // Night 2 (even): 3 alive -> wolf kills u1 -> Day 2 (standoff)
+    sOdd = wolfVotes(sOdd, u1);
+    expect(sOdd.phase).toBe("day");
+    sOdd = tieVoteToNight(sOdd); // Night 3 (odd): w + a alive, w NOT doused
+    expect(sOdd.round).toBe(3);
+
+    // Wolf votes Arsonist; Arsonist still gets their odd-night step to douse wolf, then wolf kill resolves first -> Evil wins
+    sOdd = step(sOdd, { type: "wolfVote", playerId: w, targetId: a }).state;
+    expect(sOdd.phase).toBe("night");
+    expect(viewFor(sOdd, a).myNightTurn).toBe(true);
+    const resolved = step(sOdd, { type: "douse", playerId: a, targetId: w }).state;
+    expect(resolved.phase).toBe("ended");
+    expect(resolved.winner).toBe("evil");
+    expect(resolved.players.find((p) => p.id === a)!.alive).toBe(false);
+    expect(resolved.players.find((p) => p.id === w)!.alive).toBe(true);
+  });
+
+  it("resolves multi-death ignite with 2+ Hunters one after another before checking win, and rejects ignite outside day", () => {
+    let s = startedWith(7, full({ werewolf: 1, arsonist: 1, hunter: 2, villager: 3 }));
+    const wolf = idOf(s, "werewolf");
+    const arso = idOf(s, "arsonist");
+    const [h0, h1] = [idOf(s, "hunter", 0), idOf(s, "hunter", 1)];
+    const [v0, v1, v2] = [idOf(s, "villager", 0), idOf(s, "villager", 1), idOf(s, "villager", 2)];
+
+    // Night 1 (odd): wolf kills v0, Arsonist douses h0
+    s = wolfVotes(s, v0);
+    s = step(s, { type: "douse", playerId: arso, targetId: h0 }).state;
+    // Night 2 (even): wolf kills v1 -> Day 2
+    s = tieVoteToNight(s);
+    s = wolfVotes(s, v1);
+    // Night 3 (odd): wolf kills v2, Arsonist douses h1 -> Day 3: alive = wolf, arso, h0 (doused), h1 (doused)
+    s = tieVoteToNight(s);
+    s = wolfVotes(s, v2);
+    s = step(s, { type: "douse", playerId: arso, targetId: h1 }).state;
+
+    // Cannot ignite during voting
+    expect(() => step(openVote(s), { type: "ignite", playerId: arso })).toThrow(/during the day/);
+
+    // Ignite kills BOTH h0 and h1 at once -> pauses in hunterShot, neither side wins yet
+    const afterIgnite = step(s, { type: "ignite", playerId: arso });
+    expect(afterIgnite.state.doused).toEqual([]);
+    expect(afterIgnite.state.phase).toBe("hunterShot");
+    expect(afterIgnite.state.winner).toBeNull();
+    expect(afterIgnite.state.hunterShot).toEqual({ hunterIds: [h0, h1], next: "day" });
+    expect(afterIgnite.events.find((e) => e.type === "ignite_result")).toEqual({
+      type: "ignite_result",
+      to: "all",
+      killedIds: [h0, h1],
+    });
+    // Cannot ignite during hunterShot
+    expect(() => step(afterIgnite.state, { type: "ignite", playerId: arso })).toThrow(/during the day/);
+
+    // Branch A: h0 shoots wolf, then h1 STILL gets their shot -> h1 shoots Arsonist -> Good wins!
+    const afterFirstShot = step(afterIgnite.state, { type: "hunterAction", playerId: h0, targetId: wolf }).state;
+    expect(afterFirstShot.phase).toBe("hunterShot");
+    expect(afterFirstShot.winner).toBeNull();
+    expect(afterFirstShot.hunterShot).toEqual({ hunterIds: [h1], next: "day" });
+
+    const goodWins = step(afterFirstShot, { type: "hunterAction", playerId: h1, targetId: arso }).state;
+    expect(goodWins.phase).toBe("ended");
+    expect(goodWins.winner).toBe("good");
+  });
+
+  it("lets Arsonist win by igniting everyone else, and handles neutral/Stalker ignite interactions", () => {
+    // 1) Ignite everyone else -> Arsonist wins
+    let s1 = startedWith(4, full({ werewolf: 1, arsonist: 1, villager: 2 }));
+    const w = idOf(s1, "werewolf");
+    const a = idOf(s1, "arsonist");
+    const [v0, v1] = [idOf(s1, "villager", 0), idOf(s1, "villager", 1)];
+    s1 = wolfVotes(s1, v0);
+    s1 = step(s1, { type: "douse", playerId: a, targetId: w }).state;
+    s1 = tieVoteToNight(s1);
+    s1 = wolfVotes(s1, v1); // 2 alive: w (doused) + a
+    const won = step(s1, { type: "ignite", playerId: a }).state;
+    expect(won.phase).toBe("ended");
+    expect(won.winner).toBe("arsonist");
+    expect(won.doused).toEqual([]);
+
+    // 2) Ignited Jester does not win; Hitman target ignited -> Hitman becomes Survivor; Stalker evilKills unchanged
+    const pickLastRng = () => 0.99; // ensures Hitman targets a villager/Jester rather than someone else if possible
+    let s2 = createGame("ABCD", "p0", "Player0");
+    for (let i = 1; i < 8; i++) s2 = step(s2, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
+    s2 = step(s2, {
+      type: "setRoles",
+      playerId: "p0",
+      config: full({ stalker: 1, arsonist: 1, jester: 1, hitman: 1, villager: 4 }),
+    }).state;
+    s2 = transition(s2, { type: "start", playerId: "p0" }, pickLastRng).state;
+
+    const stalker = idOf(s2, "stalker");
+    const arso = idOf(s2, "arsonist");
+    const jester = idOf(s2, "jester");
+    const hitman = idOf(s2, "hitman");
+    const target = s2.hitmanTargets[hitman];
+    expect(target).toBeDefined();
+    const spare = () =>
+      s2.players.find((p) => p.alive && p.role === "villager" && p.id !== target)!.id;
+
+    // Night 1 (odd): Stalker kills spare villager (evilKills=1), Arsonist douses Jester
+    s2 = wolfVotes(s2, spare());
+    s2 = step(s2, { type: "douse", playerId: arso, targetId: jester }).state;
+    // Night 2 (even): Stalker kills spare villager (evilKills=2)
+    s2 = tieVoteToNight(s2);
+    s2 = wolfVotes(s2, spare());
+    // Night 3 (odd): Stalker kills spare villager (evilKills=3), Arsonist douses Hitman's target (or skips if target === jester)
+    s2 = tieVoteToNight(s2);
+    s2 = wolfVotes(s2, spare());
+    s2 = step(s2, { type: "douse", playerId: arso, targetId: target === jester ? null : target }).state;
+
+    // Ignite Jester + Hitman's target (if target is jester, livingDoused has 1 player; either way both die/trigger)
+    const afterIgnite = step(s2, { type: "ignite", playerId: arso }).state;
+    expect(afterIgnite.players.find((p) => p.id === jester)!.alive).toBe(false);
+    expect(afterIgnite.neutralWinners).toEqual([]); // Jester did NOT win on ignite
+    expect(afterIgnite.players.find((p) => p.id === hitman)!.role).toBe("survivor"); // Hitman converted to Survivor
+    expect(afterIgnite.evilKills).toBe(3); // ignite kills did NOT increment evilKills
+  });
+});
+
 describe("day vote", () => {
   it("a tie eliminates nobody and starts the next night", () => {
     const { s: afterNight, wolf, seer } = finishNightOne(startedGame(4));
@@ -1469,6 +1844,7 @@ describe("legacy state compatibility", () => {
     expect(started.roleConfig).toEqual({
       werewolf: 1,
       stalker: 0,
+      arsonist: 0,
       seer: 1,
       hunter: 0,
       detective: 0,
@@ -1477,5 +1853,31 @@ describe("legacy state compatibility", () => {
       hitman: 0,
       survivor: 0,
     });
+  });
+
+  it("loads and transitions a pre-Phase-4 Redis room missing doused, arsonistTargets, and arsonist config", () => {
+    const base = startedWith(4, full({ werewolf: 1, arsonist: 1, villager: 2 }));
+    const wolf = idOf(base, "werewolf");
+    const arso = idOf(base, "arsonist");
+    const v0 = idOf(base, "villager", 0);
+    const v1 = idOf(base, "villager", 1);
+
+    const legacy = structuredClone(base) as unknown as Record<string, unknown>;
+    delete legacy.doused;
+    delete (legacy.nightState as Record<string, unknown>).arsonistTargets;
+
+    const afterWolf = step(legacy as unknown as GameState, { type: "wolfVote", playerId: wolf, targetId: v0 }).state;
+    expect(afterWolf.doused).toEqual([]);
+    expect(afterWolf.nightState.arsonistTargets).toEqual({});
+
+    const afterDouse = step(afterWolf, { type: "douse", playerId: arso, targetId: v1 }).state;
+    expect(afterDouse.doused).toEqual([v1]);
+    expect(viewFor(afterDouse, arso).myDoused).toEqual([v1]);
+
+    // returnToLobby clears doused as well
+    const ended = everyoneVotes(openVote(afterDouse), wolf, arso);
+    expect(ended.phase).toBe("ended");
+    const back = step(ended, { type: "returnToLobby", playerId: "p0" }).state;
+    expect(back.doused).toEqual([]);
   });
 });
