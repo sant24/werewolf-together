@@ -471,18 +471,23 @@ function guess(s: GameState, a: OF<"guess">, events: GameEvent[], rng: Rng) {
   const correct = target.role === a.role;
   const victimId = correct ? target.id : guesser.id;
   killPlayer(s, victimId, "guess", events, rng);
-  events.push({
-    type: "guess_result",
-    to: "all",
-    guesserId: guesser.id,
-    targetId: target.id,
-    guessedRole: a.role,
-    correct,
-  });
-
   if (correct) {
+    events.push({
+      type: "guess_result",
+      to: "all",
+      guesserId: guesser.id,
+      targetId: target.id,
+      guessedRole: a.role,
+      correct: true,
+    });
     afterDeath(s, events, target.id, "day", rng);
   } else {
+    events.push({
+      type: "guess_result",
+      to: "all",
+      guesserId: guesser.id,
+      correct: false,
+    });
     proceed(s, events, "day", rng);
   }
 }

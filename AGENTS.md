@@ -1,6 +1,11 @@
+When the user reports a bug or error, follow the /fix-bug workflow.
+Run diagnostic commands (tsc, vitest, build) yourself. Never ask the user to run them.
+Check docs/BUGS.md for known issues before debugging.
 Read HANDOFF.md at the start of every session.
 Game rules and role definitions are in docs/ROLES.md. Read it before changing anything about roles, phases, or win conditions.
 Work on one phase at a time, as listed in HANDOFF.md.
+Any new GameState field must be backfilled in normalizeState (game/engine.ts and lib/redis.ts) so old rooms don't crash.
+Never put private data (roles, guesses, doused lists) in public events.
 
 <!-- BEGIN:nextjs-agent-rules -->
 

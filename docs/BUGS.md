@@ -1,0 +1,2 @@
+# Bug log
+- 2026-12-13: Server TypeError "Cannot read properties of undefined" with a generated ID, after the Phase 3 changes. Root cause: missing Phase 3 fields (`guesses`, `evilKills`) on pre-Phase-3 Redis rooms when `recordEvilKill` indexed `s.guesses[p.id]`. Fix: added `normalizeState` in `game/engine.ts` and `lib/redis.ts` to backfill missing fields on load/transition, plus regression tests. How to recognize: server `TypeError` reading a playerId on a newly added `GameState` map right after deploying a schema change. Status: fixed.

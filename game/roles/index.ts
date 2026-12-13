@@ -91,7 +91,7 @@ export function configProblem(playerCount: number, config: RoleConfig): string |
   if (killers < 1) return "Add at least 1 evil or neutral killer role";
   // If everyone were in the wolf pack there would be nobody left to kill and the night could never end.
   const wolfPackCount = ROLES.filter(isWolfPack).reduce((sum, r) => sum + config[r], 0);
-  if (wolfPackCount >= playerCount) return "At least one player must not be a werewolf";
+  if (wolfPackCount >= playerCount) return "At least one player must not be on the wolf team";
   // Each Hitman needs someone else to target: a good player or a non-killer neutral.
   const targets = categoryTotal(config, "good") + categoryTotal(config, "neutral");
   if (config.hitman > 0 && targets < 2) return "The Hitman needs a good or neutral player to target";

@@ -180,7 +180,7 @@ describe("role settings", () => {
 
   it("refuses to start when everyone would be a werewolf", () => {
     const s = lobbyWith(4, full({ werewolf: 4 }));
-    expect(() => step(s, { type: "start", playerId: "p0" })).toThrow(/not be a werewolf/);
+    expect(() => step(s, { type: "start", playerId: "p0" })).toThrow(/not be on the wolf team/);
   });
 
   it("a game without a seer ends the night as soon as the werewolf has voted", () => {
@@ -1025,12 +1025,15 @@ describe("guessers", () => {
     expect(res.state.players.find((p) => p.id === det)!.alive).toBe(false);
     expect(res.state.players.find((p) => p.id === villager)!.alive).toBe(true);
     expect(res.state.guesses[det]).toBe(0);
-    expect(res.events.find((e) => e.type === "guess_result")).toMatchObject({
+    const guessEvent = res.events.find((e) => e.type === "guess_result");
+    expect(guessEvent).toEqual({
+      type: "guess_result",
+      to: "all",
       guesserId: det,
-      targetId: villager,
-      guessedRole: "werewolf",
       correct: false,
     });
+    expect("targetId" in guessEvent!).toBe(false);
+    expect("guessedRole" in guessEvent!).toBe(false);
   });
 
   it("does not give the Jester a win when killed by a guess", () => {
@@ -1085,6 +1088,236 @@ describe("guessers", () => {
     expect(lobby.guesses).toEqual({});
     expect(lobby.evilKills).toBe(0);
     expect(lobby.dayGrantRound).toBe(0);
+  });
+
+  it("lets a Stalker guess a Werewolf teammate and rejects Stalker self-guesses", () => {
+    let s = startedWith(8, full({ werewolf: 1, stalker: 1, villager: 6 }));
+    const wolf = idOf(s, "werewolf");
+    const stalker = idOf(s, "stalker");
+
+    s = wolfNightKill(s, idOf(s, "villager", 0));
+    s = tieVoteToNight(s);
+    s = wolfNightKill(s, idOf(s, "villager", 0));
+    expect(viewFor(s, stalker).myGuesses).toBe(1);
+
+    // Self-guess rejected and not spent
+    expect(() => step(s, { type: "guess", playerId: stalker, targetId: stalker, role: "stalker" })).toThrow(/yourself/);
+    expect(viewFor(s, stalker).myGuesses).toBe(1);
+
+    // Correct teammate guess kills Werewolf
+    const right = step(s, { type: "guess", playerId: stalker, targetId: wolf, role: "werewolf" }).state;
+    expect(right.players.find((p) => p.id === wolf)!.alive).toBe(false);
+    expect(right.players.find((p) => p.id === stalker)!.alive).toBe(true);
+    expect(viewFor(right, stalker).myGuesses).toBe(0);
+    expect(right.phase).toBe("day");
+
+    // Wrong teammate guess kills Stalker and hides target/role in public event
+    const wrong = step(s, { type: "guess", playerId: stalker, targetId: wolf, role: "villager" });
+    expect(wrong.state.players.find((p) => p.id === stalker)!.alive).toBe(false);
+    expect(wrong.state.players.find((p) => p.id === wolf)!.alive).toBe(true);
+    const ev = wrong.events.find((e) => e.type === "guess_result");
+    expect(ev).toEqual({ type: "guess_result", to: "all", guesserId: stalker, correct: false });
+  });
+
+  it("lets a Stalker bank 2+ guesses across 4 nightly kills and guess multiple times in one day", () => {
+    let s = startedWith(10, full({ stalker: 1, detective: 1, jester: 1, villager: 7 }));
+    const stalker = idOf(s, "stalker");
+    const det = idOf(s, "detective");
+    const jester = idOf(s, "jester");
+
+    for (let night = 1; night <= 4; night++) {
+      if (night > 1) s = tieVoteToNight(s);
+      s = wolfNightKill(s, idOf(s, "villager", 0));
+    }
+    expect(s.evilKills).toBe(4);
+    expect(viewFor(s, stalker).myGuesses).toBe(2);
+
+    s = step(s, { type: "guess", playerId: stalker, targetId: det, role: "detective" }).state;
+    expect(s.players.find((p) => p.id === det)!.alive).toBe(false);
+    expect(viewFor(s, stalker).myGuesses).toBe(1);
+    expect(s.phase).toBe("day");
+
+    s = step(s, { type: "guess", playerId: stalker, targetId: jester, role: "jester" }).state;
+    expect(s.players.find((p) => p.id === jester)!.alive).toBe(false);
+    expect(viewFor(s, stalker).myGuesses).toBe(0);
+    expect(s.phase).toBe("day");
+  });
+
+  it("does not count Hunter shots or Detective guess kills toward evilKills", () => {
+    let s = startedWith(8, full({ stalker: 1, detective: 1, hunter: 1, villager: 5 }));
+    const hunter = idOf(s, "hunter");
+    const det = idOf(s, "detective");
+
+    s = wolfNightKill(s, idOf(s, "villager", 0));
+    expect(s.evilKills).toBe(1);
+    s = tieVoteToNight(s);
+
+    // Night 2 wolf kills Hunter -> evilKills becomes 2, Hunter shoots a villager -> still 2
+    s = wolfNightKill(s, hunter);
+    expect(s.evilKills).toBe(2);
+    s = step(s, { type: "hunterAction", playerId: hunter, targetId: idOf(s, "villager", 0) }).state;
+    expect(s.evilKills).toBe(2);
+    expect(s.phase).toBe("day");
+
+    // Detective guess kills a villager -> evilKills still 2
+    s = step(s, { type: "guess", playerId: det, targetId: idOf(s, "villager", 0), role: "villager" }).state;
+    expect(s.evilKills).toBe(2);
+  });
+
+  it("does not award guesses to a dead Detective or a dead Stalker", () => {
+    // Dead Detective
+    let s1 = startedWith(6, full({ werewolf: 1, detective: 1, villager: 4 }));
+    const det = idOf(s1, "detective");
+    s1 = wolfNightKill(s1, det);
+    s1 = tieVoteToNight(s1);
+    s1 = wolfNightKill(s1, idOf(s1, "villager", 0));
+    expect(s1.round).toBe(2);
+    expect(s1.guesses[det] ?? 0).toBe(0);
+    expect(viewFor(s1, det).myGuesses).toBe(0);
+    expect(() => step(s1, { type: "guess", playerId: det, targetId: idOf(s1, "werewolf"), role: "werewolf" })).toThrow(
+      /dead/,
+    );
+
+    // Dead Stalker
+    let s2 = startedWith(6, full({ werewolf: 1, stalker: 1, villager: 4 }));
+    const stalker = idOf(s2, "stalker");
+    const wolf = idOf(s2, "werewolf");
+    s2 = wolfNightKill(s2, idOf(s2, "villager", 0));
+    expect(s2.evilKills).toBe(1);
+    s2 = everyoneVotes(openVote(s2), stalker, wolf);
+    s2 = wolfNightKill(s2, idOf(s2, "villager", 0));
+    expect(s2.evilKills).toBe(2);
+    expect(s2.guesses[stalker] ?? 0).toBe(0);
+    expect(viewFor(s2, stalker).myGuesses).toBe(0);
+    expect(() => step(s2, { type: "guess", playerId: stalker, targetId: wolf, role: "werewolf" })).toThrow(/dead/);
+  });
+
+  it("rejects guessing hitman and accepts survivor after a Hitman converts", () => {
+    const pickLastRng = () => 0.99; // Hitman picks a villager rather than Detective
+    let s = createGame("ABCD", "p0", "Player0");
+    for (let i = 1; i < 7; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
+    s = step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, detective: 1, hitman: 1, villager: 4 }) }).state;
+    s = transition(s, { type: "start", playerId: "p0" }, pickLastRng).state;
+
+    const det = idOf(s, "detective");
+    const hitman = idOf(s, "hitman");
+    const target = s.hitmanTargets[hitman];
+    expect(target).not.toBe(det);
+
+    s = wolfNightKill(s, target);
+    expect(s.players.find((p) => p.id === hitman)!.role).toBe("survivor");
+    s = tieVoteToNight(s);
+    s = wolfNightKill(s, s.players.find((p) => p.alive && p.role === "villager")!.id);
+    expect(viewFor(s, det).myGuesses).toBe(1);
+
+    const wrong = step(s, { type: "guess", playerId: det, targetId: hitman, role: "hitman" });
+    expect(wrong.state.players.find((p) => p.id === det)!.alive).toBe(false);
+    expect(wrong.state.players.find((p) => p.id === hitman)!.alive).toBe(true);
+    expect(wrong.events.find((e) => e.type === "guess_result")).toEqual({
+      type: "guess_result",
+      to: "all",
+      guesserId: det,
+      correct: false,
+    });
+
+    const right = step(s, { type: "guess", playerId: det, targetId: hitman, role: "survivor" }).state;
+    expect(right.players.find((p) => p.id === hitman)!.alive).toBe(false);
+    expect(right.players.find((p) => p.id === det)!.alive).toBe(true);
+  });
+
+  it("handles a guessed Hunter shooting the guesser, or shooting someone else while the guesser continues", () => {
+    let s = startedWith(10, full({ werewolf: 1, detective: 1, hunter: 1, jester: 1, villager: 6 }));
+    const det = idOf(s, "detective");
+    const hunter = idOf(s, "hunter");
+    const jester = idOf(s, "jester");
+
+    for (let night = 1; night <= 4; night++) {
+      if (night > 1) s = tieVoteToNight(s);
+      s = wolfNightKill(s, idOf(s, "villager", 0));
+    }
+    expect(s.round).toBe(4);
+    expect(viewFor(s, det).myGuesses).toBe(2);
+
+    const paused = step(s, { type: "guess", playerId: det, targetId: hunter, role: "hunter" }).state;
+    expect(paused.phase).toBe("hunterShot");
+    expect(viewFor(paused, det).myGuesses).toBe(1);
+
+    // Branch A: Hunter shoots the guesser -> guesser dies and cannot use the remaining guess
+    const shotGuesser = step(paused, { type: "hunterAction", playerId: hunter, targetId: det }).state;
+    expect(shotGuesser.phase).toBe("day");
+    expect(shotGuesser.players.find((p) => p.id === det)!.alive).toBe(false);
+    expect(viewFor(shotGuesser, det).myGuesses).toBe(0);
+    expect(() => step(shotGuesser, { type: "guess", playerId: det, targetId: jester, role: "jester" })).toThrow(/dead/);
+
+    // Branch B: Hunter shoots a villager -> Detective keeps 1 banked guess and can guess again same day
+    const shotOther = step(paused, {
+      type: "hunterAction",
+      playerId: hunter,
+      targetId: idOf(paused, "villager", 0),
+    }).state;
+    expect(shotOther.phase).toBe("day");
+    expect(shotOther.round).toBe(4);
+    expect(viewFor(shotOther, det).myGuesses).toBe(1);
+
+    const secondGuess = step(shotOther, { type: "guess", playerId: det, targetId: jester, role: "jester" }).state;
+    expect(secondGuess.players.find((p) => p.id === jester)!.alive).toBe(false);
+    expect(viewFor(secondGuess, det).myGuesses).toBe(0);
+    expect(secondGuess.phase).toBe("day");
+  });
+
+  it("rejects guesses in night and hunterShot phases and for non-guesser roles", () => {
+    let s = startedWith(9, full({ werewolf: 1, detective: 1, hunter: 1, villager: 6 }));
+    const det = idOf(s, "detective");
+    const hunter = idOf(s, "hunter");
+    const wolf = idOf(s, "werewolf");
+
+    s = wolfNightKill(s, idOf(s, "villager", 0));
+    s = tieVoteToNight(s);
+    s = wolfNightKill(s, idOf(s, "villager", 0));
+    expect(viewFor(s, det).myGuesses).toBe(1);
+
+    // Non-guesser role rejected
+    expect(() =>
+      step(s, { type: "guess", playerId: idOf(s, "villager", 0), targetId: wolf, role: "werewolf" }),
+    ).toThrow(/cannot guess/);
+
+    // Night phase rejected without spending
+    const night3 = tieVoteToNight(s);
+    expect(night3.phase).toBe("night");
+    expect(() => step(night3, { type: "guess", playerId: det, targetId: wolf, role: "werewolf" })).toThrow(
+      /during the day/,
+    );
+    expect(viewFor(night3, det).myGuesses).toBe(1);
+
+    // Advance to Day 4 (2 guesses) and trigger hunterShot
+    s = wolfNightKill(night3, idOf(night3, "villager", 0));
+    s = tieVoteToNight(s);
+    s = wolfNightKill(s, idOf(s, "villager", 0));
+    expect(viewFor(s, det).myGuesses).toBe(2);
+
+    const paused = step(s, { type: "guess", playerId: det, targetId: hunter, role: "hunter" }).state;
+    expect(paused.phase).toBe("hunterShot");
+    expect(() => step(paused, { type: "guess", playerId: det, targetId: wolf, role: "werewolf" })).toThrow(
+      /during the day/,
+    );
+    expect(viewFor(paused, det).myGuesses).toBe(1);
+  });
+
+  it("awards +1 guess to every living Stalker on the 2nd nightly kill", () => {
+    let s = startedWith(8, full({ stalker: 2, villager: 6 }));
+    const s1 = idOf(s, "stalker", 0);
+    const s2 = idOf(s, "stalker", 1);
+
+    s = wolfNightKill(s, idOf(s, "villager", 0));
+    expect(s.evilKills).toBe(1);
+    expect(viewFor(s, s1).myGuesses).toBe(0);
+    expect(viewFor(s, s2).myGuesses).toBe(0);
+
+    s = tieVoteToNight(s);
+    s = wolfNightKill(s, idOf(s, "villager", 0));
+    expect(s.evilKills).toBe(2);
+    expect(viewFor(s, s1).myGuesses).toBe(1);
+    expect(viewFor(s, s2).myGuesses).toBe(1);
   });
 });
 

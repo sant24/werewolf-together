@@ -151,7 +151,8 @@ export type GameEvent =
   | { type: "night_result"; to: "all"; killedId: string | null }
   | { type: "hunter_died"; to: "all"; hunterId: string }
   | { type: "hunter_shot"; to: "all"; hunterId: string; targetId: string }
-  | { type: "guess_result"; to: "all"; guesserId: string; targetId: string; guessedRole: Role; correct: boolean }
+  | { type: "guess_result"; to: "all"; guesserId: string; targetId: string; guessedRole: Role; correct: true }
+  | { type: "guess_result"; to: "all"; guesserId: string; correct: false }
   | { type: "vote_started"; to: "all" }
   | {
       type: "vote_result";

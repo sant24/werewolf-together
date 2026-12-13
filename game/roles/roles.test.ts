@@ -42,9 +42,9 @@ describe("role registry", () => {
   });
 
   it("rejects a room where wolf-pack roles (werewolves + stalkers) fill every seat", () => {
-    const allWolfPack = {
-      werewolf: 2,
-      stalker: 2,
+    const base = {
+      werewolf: 0,
+      stalker: 0,
       seer: 0,
       hunter: 0,
       detective: 0,
@@ -53,7 +53,8 @@ describe("role registry", () => {
       hitman: 0,
       survivor: 0,
     };
-    expect(configProblem(4, allWolfPack)).toMatch(/not be a werewolf/);
+    expect(configProblem(4, { ...base, werewolf: 2, stalker: 2 })).toMatch(/not be on the wolf team/);
+    expect(configProblem(4, { ...base, stalker: 4 })).toMatch(/not be on the wolf team/);
   });
 
   it("only puts roles with a night ability in the night order", () => {

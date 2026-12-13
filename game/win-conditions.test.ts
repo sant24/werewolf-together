@@ -71,4 +71,14 @@ describe("winnersFor", () => {
   it("lists only neutral winners and living survivors when a neutral ends the game", () => {
     expect(winnersFor({ ...game, neutralWinners: ["p4"] }, "neutral").sort()).toEqual(["p2", "p4"]);
   });
+
+  it("includes Stalkers (living or dead) in winnersFor when evil wins", () => {
+    const withStalker = gameWith([
+      ["werewolf", true],
+      ["stalker", false],
+      ["villager", false],
+      ["survivor", true],
+    ]);
+    expect(winnersFor(withStalker, "evil").sort()).toEqual(["p0", "p1", "p3"]);
+  });
 });
