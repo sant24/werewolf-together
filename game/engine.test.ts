@@ -519,6 +519,18 @@ describe("neutral roles", () => {
       expect(viewFor(res.state, "p1").settings).toEqual({ endGameOnNeutralWin: true });
       expect(res.events.find((e) => e.type === "settings_updated")).toBeDefined();
       expect(() => step(startedGame(4), { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: true } })).toThrow(/lobby/);
+
+      let ended = startedNeutral("jester", true);
+      ended = nightKill(ended, idOf(ended, "villager"));
+      ended = voteOut(ended, idOf(ended, "jester"));
+      expect(ended.phase).toBe("ended");
+
+      const back = step(ended, { type: "returnToLobby", playerId: "p0" }).state;
+      expect(back.phase).toBe("lobby");
+      expect(back.settings).toEqual({ endGameOnNeutralWin: true });
+      expect(viewFor(back, "p1").settings).toEqual({ endGameOnNeutralWin: true });
+      expect(back.neutralWinners).toEqual([]);
+      expect(back.hitmanTargets).toEqual({});
     });
   });
 
@@ -576,7 +588,9 @@ describe("neutral roles", () => {
       const res = step(s, { type: "wolfVote", playerId: idOf(s, "werewolf"), targetId: target });
 
       expect(res.state.players.find((p) => p.id === hitman)!.role).toBe("survivor");
+      expect(res.state.hitmanTargets[hitman]).toBeUndefined();
       expect(viewFor(res.state, hitman).me?.role).toBe("survivor");
+      expect(viewFor(res.state, hitman).myTargetId).toBeNull();
       expect(res.events.find((e) => e.type === "role_changed")).toEqual({ type: "role_changed", to: hitman, role: "survivor" });
       expect(res.state.neutralWinners).toEqual([]);
     });
@@ -674,6 +688,99 @@ describe("neutral roles", () => {
     expect(configProblem(4, full({ werewolf: 3, hitman: 1 }))).toMatch(/Hitman needs/);
     expect(configProblem(4, full({ werewolf: 1, villager: 2, hitman: 1 }))).toBeNull();
     expect(configProblem(4, full({ werewolf: 2, hitman: 2 }))).toBeNull(); // each Hitman can target the other
+  });
+
+  it("turns the Hitman into a Survivor when their target is killed by a hunter shot", () => {
+    let s = startedWith(5, full({ werewolf: 1, hunter: 2, villager: 1, hitman: 1 }));
+    const hitman = idOf(s, "hitman");
+    const target = s.hitmanTargets[hitman];
+    const shooter = s.players.find((p) => p.role === "hunter" && p.id !== target)!.id;
+
+    s = nightKill(s, shooter);
+    expect(s.phase).toBe("hunterShot");
+    const res = step(s, { type: "hunterAction", playerId: shooter, targetId: target });
+
+    expect(res.state.players.find((p) => p.id === hitman)!.role).toBe("survivor");
+    expect(res.state.hitmanTargets[hitman]).toBeUndefined();
+    expect(viewFor(res.state, hitman).myTargetId).toBeNull();
+    expect(res.events.find((e) => e.type === "role_changed")).toEqual({
+      type: "role_changed",
+      to: hitman,
+      role: "survivor",
+    });
+    expect(res.state.neutralWinners).toEqual([]);
+  });
+
+  it("does not give the Jester a win when killed by a hunter shot", () => {
+    let s = startedWith(5, full({ werewolf: 1, hunter: 1, villager: 2, jester: 1 }));
+    const hunter = idOf(s, "hunter");
+    const jester = idOf(s, "jester");
+
+    s = nightKill(s, hunter);
+    expect(s.phase).toBe("hunterShot");
+    const res = step(s, { type: "hunterAction", playerId: hunter, targetId: jester }).state;
+
+    expect(res.players.find((p) => p.id === jester)!.alive).toBe(false);
+    expect(res.neutralWinners).toEqual([]);
+    expect(res.phase).toBe("day");
+  });
+
+  it("lets a Hitman who became a Survivor win alongside the winning team", () => {
+    let s = startedNeutral("hitman", false);
+    const hitman = idOf(s, "hitman");
+    const wolf = idOf(s, "werewolf");
+    s = nightKill(s, s.hitmanTargets[hitman]);
+    expect(s.players.find((p) => p.id === hitman)!.role).toBe("survivor");
+
+    const res = everyoneVotes(openVote(s), wolf, hitman);
+    expect(res.phase).toBe("ended");
+    expect(res.winner).toBe("good");
+    expect(res.winners).toContain(hitman);
+    expect(res.winners).not.toContain(wolf);
+  });
+
+  it("can assign a Hitman a non-killer neutral target", () => {
+    const s = startedWith(4, full({ werewolf: 2, jester: 1, hitman: 1 }));
+    const hitman = idOf(s, "hitman");
+    const jester = idOf(s, "jester");
+    expect(s.hitmanTargets[hitman]).toBe(jester);
+    expect(viewFor(s, hitman).myTargetId).toBe(jester);
+  });
+
+  it("resolves a voted-out Hunter's shot before ending on a Hitman win", () => {
+    let s = createGame("ABCD", "p0", "Player0");
+    for (let i = 1; i < 5; i++) s = step(s, { type: "join", playerId: `p${i}`, name: `Player${i}` }).state;
+    s = step(s, { type: "setSettings", playerId: "p0", settings: { endGameOnNeutralWin: true } }).state;
+    s = step(s, { type: "setRoles", playerId: "p0", config: full({ werewolf: 1, hunter: 1, villager: 2, hitman: 1 }) }).state;
+    s = step(s, { type: "start", playerId: "p0" }).state;
+
+    const hunter = idOf(s, "hunter");
+    const hitman = idOf(s, "hitman");
+    const wolf = idOf(s, "werewolf");
+    expect(s.hitmanTargets[hitman]).toBe(hunter);
+
+    s = nightKill(s, idOf(s, "villager", 0));
+    const afterVote = voteOut(s, hunter);
+
+    expect(afterVote.neutralWinners).toEqual([hitman]);
+    expect(afterVote.phase).toBe("hunterShot");
+    expect(afterVote.winner).toBeNull();
+    expect(afterVote.hunterShot).toEqual({ hunterIds: [hunter], next: "night" });
+
+    const neutralEnds = step(afterVote, { type: "hunterAction", playerId: hunter, targetId: wolf }).state;
+    expect(neutralEnds.phase).toBe("ended");
+    expect(neutralEnds.winner).toBe("neutral");
+    expect(neutralEnds.winners).toEqual([hitman]);
+
+    const evilEnds = step(afterVote, {
+      type: "hunterAction",
+      playerId: hunter,
+      targetId: idOf(afterVote, "villager"),
+    }).state;
+    expect(evilEnds.phase).toBe("ended");
+    expect(evilEnds.winner).toBe("evil");
+    expect(evilEnds.winners).toContain(wolf);
+    expect(evilEnds.winners).toContain(hitman);
   });
 });
 

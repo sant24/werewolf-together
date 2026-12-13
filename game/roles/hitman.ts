@@ -36,6 +36,7 @@ export const hitman: RoleDefinition = {
         completeGoal(ctx, agent);
       } else {
         agent.role = "survivor";
+        delete ctx.s.hitmanTargets[agent.id];
         ctx.events.push({ type: "role_changed", to: agent.id, role: "survivor" });
       }
     }

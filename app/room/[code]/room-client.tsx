@@ -34,10 +34,10 @@ const ROLE_LABEL = Object.fromEntries(ROLES.map((role) => [role, ROLE_INFO[role]
 const MIN_PLAYERS = 4; // keep in sync with game/engine.ts
 const MAX_PER_ROLE = 20; // keep in sync with MAX_PLAYERS in game/engine.ts
 
-function winnerText(winner: Team | null): string {
+function winnerText(winner: Team | null, winners: string[] = []): string {
   if (winner === "good") return "The good team wins!";
   if (winner === "evil") return "The evil team wins!";
-  return "A neutral player wins!";
+  return winners.length > 1 ? "Neutral players win!" : "A neutral player wins!";
 }
 
 function describeEvent(event: GameEvent, nameOf: (id: string) => string): string | null {
@@ -74,7 +74,7 @@ function describeEvent(event: GameEvent, nameOf: (id: string) => string): string
         ? `${nameOf(event.eliminatedId)} was voted out`
         : "The vote was tied, so nobody is eliminated";
     case "game_ended":
-      return winnerText(event.winner);
+      return winnerText(event.winner, event.winners);
     case "night_turn":
       return null; // only used to refresh the acting player's screen
     case "returned_to_lobby":
@@ -328,7 +328,7 @@ export default function RoomClient({ code }: { code: string }) {
       return (
         <div className="space-y-3 text-center">
           <p className="text-2xl font-bold">
-            {winnerText(view!.winner)}
+            {winnerText(view!.winner, view!.winners)}
           </p>
           {isHost ? (
             <button className={primaryButton} disabled={busy} onClick={() => act({ type: "returnToLobby" })}>

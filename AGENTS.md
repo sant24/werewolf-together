@@ -1,3 +1,7 @@
+Read HANDOFF.md at the start of every session.
+Game rules and role definitions are in docs/ROLES.md. Read it before changing anything about roles, phases, or win conditions.
+Work on one phase at a time, as listed in HANDOFF.md.
+
 <!-- BEGIN:nextjs-agent-rules -->
 
 ## This is NOT the Next.js you know
