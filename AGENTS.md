@@ -1,3 +1,6 @@
+After completing each task, if checks pass, run the /save workflow without being asked.
+Never force push, never touch git credentials or git config, never commit .env files.
+If a push fails because of authentication, report it and move on. Do not try to authenticate.
 When the user reports a bug or error, follow the /fix-bug workflow.
 Run diagnostic commands (tsc, vitest, build) yourself. Never ask the user to run them.
 Check docs/BUGS.md for known issues before debugging.
